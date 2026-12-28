@@ -7,7 +7,9 @@
     "autowarp": "autowarp.mjs"
   },
   "scripts": {
-    "test": "node test/selftest.mjs"
+    "test": "node test/selftest.mjs",
+    "test:exe": "node test/exe-selftest.mjs",
+    "build:exe": "powershell -NoProfile -ExecutionPolicy Bypass -File exe/build.ps1"
   },
   "engines": {
     "node": ">=18"

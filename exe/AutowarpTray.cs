@@ -1,0 +1,1638 @@
+// AutoWARP tray — troca o IP do Cloudflare WARP e reenvia a continuação quando o limite
+// gratuito bate em CLIs da família OpenCode (OpenCode, SpikerCode, Archive Code, forks).
+// Compilado como winexe (.NET Framework 4.x): fica em segundo plano, na bandeja do sistema.
+// Código em subconjunto C# 5 para compilar também com o csc.exe do Windows.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+[assembly: System.Reflection.AssemblyTitle("AutoWARP")]
+[assembly: System.Reflection.AssemblyProduct("AutoWARP")]
+[assembly: System.Reflection.AssemblyDescription("Troca o IP do Cloudflare WARP e reenvia a continuação no limite gratuito")]
+[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.0")]
+
+namespace AutoWarp
+{
+    internal static class Paths
+    {
+        public static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
+        public static readonly string Home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        public static readonly string AppData = NonEmpty(Environment.GetEnvironmentVariable("APPDATA"), Path.Combine(Home, "AppData", "Roaming"));
+        public static readonly string LocalAppData = NonEmpty(Environment.GetEnvironmentVariable("LOCALAPPDATA"), Path.Combine(Home, "AppData", "Local"));
+
+        public static string StateDir
+        {
+            get { return NonEmpty(Environment.GetEnvironmentVariable("AUTOWARP_STATE_DIR"), Path.Combine(LocalAppData, "autowarp")); }
+        }
+        public static string StateFile { get { return Path.Combine(StateDir, "state.json"); } }
+        public static string LogFile { get { return Path.Combine(StateDir, "autowarp.log"); } }
+        public static string ConfigFile
+        {
+            get { return NonEmpty(Environment.GetEnvironmentVariable("AUTOWARP_CONFIG"), Path.Combine(StateDir, "config.json")); }
+        }
+
+        static string NonEmpty(string v, string fallback) { return string.IsNullOrEmpty(v) ? fallback : v; }
+    }
+
+    internal static class Logger
+    {
+        static readonly object Gate = new object();
+        public static string Dir = Paths.StateDir;
+
+        public static void Write(string msg)
+        {
+            string line = "[" + DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture) + "] " + msg;
+            lock (Gate)
+            {
+                try
+                {
+                    Directory.CreateDirectory(Dir);
+                    string file = Path.Combine(Dir, "autowarp.log");
+                    try
+                    {
+                        FileInfo fi = new FileInfo(file);
+                        if (fi.Exists && fi.Length > 2 * 1024 * 1024)
+                        {
+                            if (File.Exists(file + ".1")) File.Delete(file + ".1");
+                            File.Move(file, file + ".1");
+                        }
+                    }
+                    catch { }
+                    File.AppendAllText(file, line + "\r\n", Paths.Utf8NoBom);
+                }
+                catch { }
+            }
+        }
+    }
+
+    internal sealed class AppConfig
+    {
+        public string discovery = "auto";
+        public int pollMs = 3000;
+        public int discoveryTtlMs = 15000;
+        public int recentMinutes = 60;
+        public int startGraceMinutes = 15;
+        public string continuation = "Continue de onde você parou. Retome exatamente a tarefa anterior do ponto em que foi interrompida e siga até concluir.";
+        public string ipProbeUrl = "https://www.cloudflare.com/cdn-cgi/trace";
+        public string warpCli = "";
+        public string[] warpArgs = new string[0];
+        public int maxRotateAttempts = 12;
+        public int rotateFailWaitMs = 15000;
+        public int rotateCooldownMs = 12000;
+        public bool ensureTunnelMode = true;
+        public string[] serviceFiles = new string[0];
+        public string[] limitsFiles = new string[0];
+        public string[] patterns = new string[0];
+
+        public static AppConfig Load(string file, JavaScriptSerializer js)
+        {
+            AppConfig cfg = new AppConfig();
+            if (!File.Exists(file)) return cfg;
+            try
+            {
+                Dictionary<string, object> raw = js.DeserializeObject(File.ReadAllText(file, Encoding.UTF8)) as Dictionary<string, object>;
+                if (raw == null) throw new Exception("o arquivo precisa ser um objeto JSON");
+                foreach (KeyValuePair<string, object> kv in raw)
+                {
+                    switch (kv.Key.ToLowerInvariant())
+                    {
+                        case "discovery": cfg.discovery = S(kv.Value) ?? cfg.discovery; break;
+                        case "pollms": cfg.pollMs = I(kv.Value, cfg.pollMs); break;
+                        case "discoveryttlms": cfg.discoveryTtlMs = I(kv.Value, cfg.discoveryTtlMs); break;
+                        case "recentminutes": cfg.recentMinutes = I(kv.Value, cfg.recentMinutes); break;
+                        case "startgracemminutes": cfg.startGraceMinutes = I(kv.Value, cfg.startGraceMinutes); break;
+                        case "continuation": cfg.continuation = S(kv.Value) ?? cfg.continuation; break;
+                        case "ipprobeurl": cfg.ipProbeUrl = S(kv.Value) ?? cfg.ipProbeUrl; break;
+                        case "warpcli": cfg.warpCli = S(kv.Value) ?? cfg.warpCli; break;
+                        case "warpargs": cfg.warpArgs = Arr(kv.Value, cfg.warpArgs); break;
+                        case "maxrotateattempts": cfg.maxRotateAttempts = I(kv.Value, cfg.maxRotateAttempts); break;
+                        case "rotatefailwaitms": cfg.rotateFailWaitMs = I(kv.Value, cfg.rotateFailWaitMs); break;
+                        case "rotatecooldownms": cfg.rotateCooldownMs = I(kv.Value, cfg.rotateCooldownMs); break;
+                        case "ensuretunnelmode": cfg.ensureTunnelMode = B(kv.Value, cfg.ensureTunnelMode); break;
+                        case "servicefiles": cfg.serviceFiles = Arr(kv.Value, cfg.serviceFiles); break;
+                        case "limitsfiles": cfg.limitsFiles = Arr(kv.Value, cfg.limitsFiles); break;
+                        case "patterns": cfg.patterns = Arr(kv.Value, cfg.patterns); break;
+                    }
+                }
+            }
+            catch (Exception e) { Logger.Write("config inválida em " + file + ": " + e.Message); }
+            return cfg;
+        }
+
+        static string S(object v) { return v as string; }
+        static int I(object v, int def)
+        {
+            if (v == null) return def;
+            try { return Convert.ToInt32(v, CultureInfo.InvariantCulture); } catch { return def; }
+        }
+        static bool B(object v, bool def)
+        {
+            if (v is bool) return (bool)v;
+            return def;
+        }
+        static string[] Arr(object v, string[] def)
+        {
+            object[] a = v as object[];
+            if (a == null)
+            {
+                string s = v as string;
+                if (s != null) return new string[] { s };
+                return def;
+            }
+            List<string> list = new List<string>();
+            foreach (object o in a)
+            {
+                string s = o as string;
+                if (s != null) list.Add(s);
+            }
+            return list.ToArray();
+        }
+    }
+
+    internal sealed class Service
+    {
+        public string Origin;
+        public string Password;
+        public string File;
+        public string Label;
+        public string Version;
+        public int Pid;
+        public long WarnedAt;
+    }
+
+    internal sealed class EventItem
+    {
+        public string Key;
+        public string Qk;
+        public string SessionId;
+        public string Title;
+        public Service Svc;
+        public Dictionary<string, object> Error;
+        public long Time;
+        public Dictionary<string, object> Model;
+    }
+
+    internal sealed class StateEvent
+    {
+        public long at;
+        public string service;
+        public string session;
+        public string title;
+        public string error;
+        public string ip;
+        public string outcome;
+    }
+
+    internal sealed class StateStats
+    {
+        public int detected;
+        public int rotations;
+        public int continuations;
+        public int failures;
+    }
+
+    internal sealed class StateService
+    {
+        public string label;
+        public string origin;
+        public string version;
+    }
+
+    internal sealed class State
+    {
+        public int version = 1;
+        public Dictionary<string, long> handled = new Dictionary<string, long>();
+        public Dictionary<string, int> streaks = new Dictionary<string, int>();
+        public List<StateEvent> lastEvents = new List<StateEvent>();
+        public StateStats stats = new StateStats();
+        public long heartbeat;
+        public List<StateService> services = new List<StateService>();
+    }
+
+    internal sealed class TraceInfo
+    {
+        public string IP;
+        public bool Warp;
+    }
+
+    internal sealed class RotateResult
+    {
+        public string IP;
+        public int Attempts;
+    }
+
+    internal sealed class ApiResp
+    {
+        public bool Ok;
+        public int Status;
+        public object Json;
+        public string Text;
+    }
+
+    internal sealed class Cand
+    {
+        public string Origin;
+        public string Password;
+        public string File;
+    }
+
+    internal sealed class Engine
+    {
+        public const string Version = "1.0.0";
+
+        static readonly string[] LimitPatterns = new string[] {
+            @"provider\.free-limit",
+            @"FreeUsageLimitError",
+            @"free usage limit",
+            @"used today['\u2019]?s free (?:messages|usage)",
+            @"free (?:messages|quota|usage)\b[^\n]{0,60}\b(?:limit|reached|exhausted|exceeded)",
+            @"limite (?:de uso )?gratuit",
+            @"mensagens gratuitas[^\n]{0,40}(?:hoje|limite|esgotad)",
+            @"provedor (?:em espera at[e\u00e9]|atingiu um limite)",
+        };
+
+        readonly AppConfig _cfg;
+        readonly JavaScriptSerializer _js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+        readonly HttpClient _http;
+        readonly List<Regex> _patterns = new List<Regex>();
+        readonly Dictionary<string, Service> _services = new Dictionary<string, Service>(StringComparer.OrdinalIgnoreCase);
+        readonly Queue<EventItem> _queue = new Queue<EventItem>();
+        readonly HashSet<string> _queued = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        readonly object _stateLock = new object();
+        State _state;
+        long _startedAt;
+        long _lastRotationAt;
+        string _lastRotationIp = "";
+        public volatile int WatchedServices;
+
+        public event Action<string, string> Notify;
+        public event Action StatusChanged;
+
+        public Engine(AppConfig cfg, State state)
+        {
+            _cfg = cfg;
+            _state = state;
+            HttpClientHandler handler = new HttpClientHandler();
+            handler.UseProxy = false;
+            _http = new HttpClient(handler);
+            _http.Timeout = Timeout.InfiniteTimeSpan;
+            foreach (string p in LimitPatterns) _patterns.Add(new Regex(p, RegexOptions.IgnoreCase));
+            foreach (string p in cfg.patterns)
+            {
+                try { _patterns.Add(new Regex(p, RegexOptions.IgnoreCase)); }
+                catch (Exception e) { Logger.Write("padrão inválido ignorado (" + p + "): " + e.Message); }
+            }
+        }
+
+        void RaiseNotify(string title, string text)
+        {
+            Action<string, string> h = Notify;
+            if (h != null) { try { h(title, text); } catch { } }
+        }
+        void RaiseStatus()
+        {
+            Action h = StatusChanged;
+            if (h != null) { try { h(); } catch { } }
+        }
+
+        static long Now() { return (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds; }
+        static string FmtDateTime(long ms) { return ms > 0 ? new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).ToLocalTime().ToString("g", CultureInfo.GetCultureInfo("pt-BR")) : "-"; }
+        static string Truncate(string s, int n) { if (s == null) return ""; return s.Length > n ? s.Substring(0, n) : s; }
+        static string ShortTitle(string title, string fallback)
+        {
+            string t = string.IsNullOrEmpty(title) ? (string.IsNullOrEmpty(fallback) ? "?" : fallback) : title;
+            return t.Length > 48 ? t.Substring(0, 48) : t;
+        }
+
+        // ---------- JSON helpers ----------
+        static object Get(Dictionary<string, object> d, string key)
+        {
+            if (d == null) return null;
+            object v; return d.TryGetValue(key, out v) ? v : null;
+        }
+        static Dictionary<string, object> AsDict(object o) { return o as Dictionary<string, object>; }
+        static object[] AsArr(object o) { return o as object[]; }
+        static string AsString(object o) { return o as string; }
+        static long ToLong(object o)
+        {
+            if (o == null) return 0;
+            if (o is int) return (int)o;
+            if (o is long) return (long)o;
+            if (o is double) return (long)(double)o;
+            if (o is decimal) return (long)(decimal)o;
+            try { return Convert.ToInt64(o, CultureInfo.InvariantCulture); } catch { return 0; }
+        }
+        static int ToInt(object o) { return (int)ToLong(o); }
+
+        public void SaveState()
+        {
+            lock (_stateLock)
+            {
+                try
+                {
+                    Directory.CreateDirectory(Paths.StateDir);
+                    string json = _js.Serialize(_state);
+                    string tmp = Paths.StateFile + "." + Process.GetCurrentProcess().Id + ".tmp";
+                    File.WriteAllText(tmp, json, Paths.Utf8NoBom);
+                    try { File.Replace(tmp, Paths.StateFile, null, true); }
+                    catch (Exception) { File.Copy(tmp, Paths.StateFile, true); try { File.Delete(tmp); } catch { } }
+                }
+                catch (Exception e) { Logger.Write("aviso: não gravei state.json: " + e.Message); }
+            }
+        }
+
+        // ---------- HTTP ----------
+        static string BasicAuth(string password)
+        {
+            return Convert.ToBase64String(Encoding.UTF8.GetBytes("opencode:" + password));
+        }
+
+        async Task<ApiResp> Api(Service svc, string method, string route, string body, int timeoutMs, CancellationToken t)
+        {
+            try
+            {
+                using (CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(t))
+                {
+                    cts.CancelAfter(timeoutMs);
+                    HttpRequestMessage req = new HttpRequestMessage(new HttpMethod(method), svc.Origin + route);
+                    try
+                    {
+                        req.Headers.Authorization = new AuthenticationHeaderValue("Basic", BasicAuth(svc.Password));
+                        if (body != null) req.Content = new StringContent(body, Encoding.UTF8, "application/json");
+                        using (HttpResponseMessage res = await _http.SendAsync(req, HttpCompletionOption.ResponseContentRead, cts.Token).ConfigureAwait(false))
+                        {
+                            string text = await res.Content.ReadAsStringAsync().ConfigureAwait(false);
+                            object json = null;
+                            try { json = _js.DeserializeObject(text); } catch { }
+                            return new ApiResp { Ok = res.IsSuccessStatusCode, Status = (int)res.StatusCode, Json = json, Text = text };
+                        }
+                    }
+                    finally { req.Dispose(); }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                if (t.IsCancellationRequested) throw new OperationCanceledException(t);
+                throw new Exception("tempo esgotado falando com o serviço");
+            }
+        }
+
+        async Task<object[]> LatestMessages(Service svc, string sid, int limit, CancellationToken t)
+        {
+            ApiResp res = await Api(svc, "GET", "/api/session/" + sid + "/message?order=desc&limit=" + limit, null, 7000, t).ConfigureAwait(false);
+            if (res.Json == null) return new object[0];
+            object[] arr = res.Json as object[];
+            if (arr == null)
+            {
+                Dictionary<string, object> d = AsDict(res.Json);
+                if (d != null) arr = AsArr(Get(d, "data"));
+            }
+            return arr ?? new object[0];
+        }
+
+        // ---------- descoberta ----------
+        static string ServiceLabel(string file, string origin)
+        {
+            string rel;
+            try { rel = MakeRelative(Paths.Home, file).Replace('\\', '/'); } catch { rel = file; }
+            if (rel.StartsWith("AppData/Roaming/", StringComparison.OrdinalIgnoreCase))
+            {
+                string rest = rel.Substring("AppData/Roaming/".Length);
+                int slash = rest.IndexOf('/');
+                if (slash > 0)
+                {
+                    string app = rest.Substring(0, slash);
+                    if (app.StartsWith("ai.", StringComparison.OrdinalIgnoreCase)) app = app.Substring(3);
+                    if (app.EndsWith(".desktop", StringComparison.OrdinalIgnoreCase)) app = app.Substring(0, app.Length - ".desktop".Length);
+                    return app;
+                }
+            }
+            if (rel.StartsWith(".config/opencode", StringComparison.OrdinalIgnoreCase)) return "opencode (config)";
+            if (rel.StartsWith(".local/state/opencode", StringComparison.OrdinalIgnoreCase)) return "opencode (state)";
+            return rel.Length > 0 ? rel : origin;
+        }
+
+        static string MakeRelative(string root, string path)
+        {
+            string r = Path.GetFullPath(root).TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+            string p = Path.GetFullPath(path);
+            if (p.StartsWith(r, StringComparison.OrdinalIgnoreCase)) return p.Substring(r.Length);
+            return p;
+        }
+
+        static void AddServiceDir(List<string> files, HashSet<string> seen, string dir)
+        {
+            try
+            {
+                foreach (string f in Directory.GetFiles(dir, "service*.json"))
+                    if (seen.Add(f)) files.Add(f);
+            }
+            catch { }
+        }
+
+        List<string> ListServiceCandidates()
+        {
+            List<string> files = new List<string>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (_cfg.discovery != "listed")
+            {
+                AddServiceDir(files, seen, Path.Combine(Paths.Home, ".local", "state", "opencode"));
+                AddServiceDir(files, seen, Path.Combine(Paths.Home, ".config", "opencode"));
+                string xsh = Environment.GetEnvironmentVariable("XDG_STATE_HOME");
+                if (!string.IsNullOrEmpty(xsh)) AddServiceDir(files, seen, Path.Combine(xsh, "opencode"));
+                string xch = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME");
+                if (!string.IsNullOrEmpty(xch)) AddServiceDir(files, seen, Path.Combine(xch, "opencode"));
+                try
+                {
+                    foreach (string app in Directory.GetDirectories(Paths.AppData))
+                    {
+                        AddServiceDir(files, seen, Path.Combine(app, "xdg", "state", "opencode"));
+                        AddServiceDir(files, seen, Path.Combine(app, "xdg", "config", "opencode"));
+                    }
+                }
+                catch { }
+            }
+            foreach (string f in _cfg.serviceFiles)
+            {
+                if (string.IsNullOrEmpty(f)) continue;
+                try { string full = Path.GetFullPath(f); if (seen.Add(full)) files.Add(full); } catch { }
+            }
+            string env = Environment.GetEnvironmentVariable("AUTOWARP_SERVICE_FILES");
+            if (!string.IsNullOrEmpty(env))
+            {
+                foreach (string part in env.Split(';'))
+                {
+                    string p = part.Trim();
+                    if (p.Length == 0) continue;
+                    try { string full = Path.GetFullPath(p); if (seen.Add(full)) files.Add(full); } catch { }
+                }
+            }
+            return files;
+        }
+
+        static string NormalizeOrigin(string raw)
+        {
+            Uri u;
+            if (!Uri.TryCreate(raw, UriKind.Absolute, out u)) return "";
+            if (u.Scheme != Uri.UriSchemeHttp && u.Scheme != Uri.UriSchemeHttps) return "";
+            UriBuilder b = new UriBuilder(u);
+            if (string.Equals(u.Host, "0.0.0.0", StringComparison.Ordinal)) b.Host = "127.0.0.1";
+            return b.Uri.GetLeftPart(UriPartial.Authority);
+        }
+
+        Cand CandidateFromFile(string file)
+        {
+            try
+            {
+                Dictionary<string, object> j = _js.DeserializeObject(File.ReadAllText(file, Encoding.UTF8)) as Dictionary<string, object>;
+                if (j == null) return null;
+                string pw = Get(j, "password") as string;
+                if (string.IsNullOrEmpty(pw)) return null;
+                string origin = "";
+                string url = Get(j, "url") as string;
+                if (!string.IsNullOrEmpty(url)) origin = NormalizeOrigin(url);
+                else
+                {
+                    long port = ToLong(Get(j, "port"));
+                    if (port > 0 && port < 65536) origin = "http://127.0.0.1:" + port;
+                }
+                if (origin.Length == 0) return null;
+                return new Cand { Origin = origin, Password = pw, File = file };
+            }
+            catch { return null; }
+        }
+
+        async Task<KeyValuePair<Cand, Dictionary<string, object>>> ProbeOne(Cand c, CancellationToken t)
+        {
+            try
+            {
+                using (CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(t))
+                {
+                    cts.CancelAfter(1800);
+                    HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Get, c.Origin + "/api/info");
+                    try
+                    {
+                        req.Headers.Authorization = new AuthenticationHeaderValue("Basic", BasicAuth(c.Password));
+                        using (HttpResponseMessage res = await _http.SendAsync(req, HttpCompletionOption.ResponseContentRead, cts.Token).ConfigureAwait(false))
+                        {
+                            if (!res.IsSuccessStatusCode) return new KeyValuePair<Cand, Dictionary<string, object>>(c, null);
+                            string text = await res.Content.ReadAsStringAsync().ConfigureAwait(false);
+                            Dictionary<string, object> j = null;
+                            try { j = _js.DeserializeObject(text) as Dictionary<string, object>; } catch { }
+                            if (j == null) return new KeyValuePair<Cand, Dictionary<string, object>>(c, null);
+                            if (!(Get(j, "version") is string) || !(Get(j, "paths") is Dictionary<string, object>))
+                                return new KeyValuePair<Cand, Dictionary<string, object>>(c, null);
+                            return new KeyValuePair<Cand, Dictionary<string, object>>(c, j);
+                        }
+                    }
+                    finally { req.Dispose(); }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                if (t.IsCancellationRequested) throw new OperationCanceledException(t);
+                return new KeyValuePair<Cand, Dictionary<string, object>>(c, null);
+            }
+            catch { return new KeyValuePair<Cand, Dictionary<string, object>>(c, null); }
+        }
+
+        async Task<Dictionary<string, Service>> Discover(CancellationToken t)
+        {
+            List<Cand> cands = new List<Cand>();
+            foreach (string file in ListServiceCandidates())
+            {
+                Cand c = CandidateFromFile(file);
+                if (c == null) continue;
+                bool dup = false;
+                foreach (Cand x in cands) if (string.Equals(x.Origin, c.Origin, StringComparison.OrdinalIgnoreCase)) { dup = true; break; }
+                if (!dup) cands.Add(c);
+            }
+            List<Task<KeyValuePair<Cand, Dictionary<string, object>>>> probes = new List<Task<KeyValuePair<Cand, Dictionary<string, object>>>>();
+            foreach (Cand c in cands) probes.Add(ProbeOne(c, t));
+            await Task.WhenAll(probes.ToArray()).ConfigureAwait(false);
+            Dictionary<string, Service> byOrigin = new Dictionary<string, Service>(StringComparer.OrdinalIgnoreCase);
+            foreach (Task<KeyValuePair<Cand, Dictionary<string, object>>> task in probes)
+            {
+                KeyValuePair<Cand, Dictionary<string, object>> kv = task.Result;
+                if (kv.Value == null) continue;
+                if (byOrigin.ContainsKey(kv.Key.Origin)) continue;
+                Dictionary<string, object> info = kv.Value;
+                Service s = new Service();
+                s.Origin = kv.Key.Origin;
+                s.Password = kv.Key.Password;
+                s.File = kv.Key.File;
+                s.Label = ServiceLabel(kv.Key.File, kv.Key.Origin);
+                s.Version = Convert.ToString(Get(info, "version"), CultureInfo.InvariantCulture);
+                s.Pid = ToInt(Get(info, "pid"));
+                byOrigin[kv.Key.Origin] = s;
+            }
+            return byOrigin;
+        }
+
+        // ---------- classificação de limite ----------
+        bool IsLimitError(Dictionary<string, object> err)
+        {
+            if (err == null) return false;
+            string type = AsString(Get(err, "type"));
+            if (type == "provider.free-limit") return true;
+            string msg = AsString(Get(err, "message"));
+            Dictionary<string, object> resp = AsDict(Get(err, "response"));
+            string body = resp != null ? AsString(Get(resp, "body")) : null;
+            List<string> parts = new List<string>();
+            if (!string.IsNullOrEmpty(type)) parts.Add(type);
+            if (!string.IsNullOrEmpty(msg)) parts.Add(msg);
+            if (!string.IsNullOrEmpty(body)) parts.Add(body);
+            string text = string.Join("\n", parts.ToArray());
+            foreach (Regex re in _patterns) if (re.IsMatch(text)) return true;
+            return false;
+        }
+
+        // ---------- varredura ----------
+        async Task Scan(CancellationToken t)
+        {
+            long now = Now();
+            long recentMs = _cfg.recentMinutes * 60000L;
+            foreach (Service svc in _services.Values.ToList())
+            {
+                ApiResp list;
+                try { list = await Api(svc, "GET", "/api/session?limit=40", null, 7000, t).ConfigureAwait(false); }
+                catch (Exception e)
+                {
+                    if (t.IsCancellationRequested) throw new OperationCanceledException(t);
+                    if (svc.WarnedAt == 0 || now - svc.WarnedAt > 60000)
+                    {
+                        Logger.Write("serviço " + svc.Label + " [" + svc.Origin + "] sem resposta: " + e.Message);
+                        svc.WarnedAt = now;
+                    }
+                    continue;
+                }
+                if (!list.Ok || list.Json == null) continue;
+                object[] sessions = list.Json as object[];
+                if (sessions == null)
+                {
+                    Dictionary<string, object> ld = AsDict(list.Json);
+                    sessions = ld != null ? AsArr(Get(ld, "data")) : null;
+                }
+                if (sessions == null) continue;
+
+                foreach (object so in sessions)
+                {
+                    Dictionary<string, object> s = AsDict(so);
+                    if (s == null) continue;
+                    string sid = AsString(Get(s, "id"));
+                    if (string.IsNullOrEmpty(sid)) continue;
+                    Dictionary<string, object> stime = AsDict(Get(s, "time"));
+                    long updated = 0;
+                    if (stime != null)
+                    {
+                        updated = ToLong(Get(stime, "updated"));
+                        if (updated == 0) updated = ToLong(Get(stime, "created"));
+                    }
+                    if (now - updated > recentMs) continue;
+
+                    object[] msgs;
+                    try { msgs = await LatestMessages(svc, sid, 8, t).ConfigureAwait(false); }
+                    catch (Exception)
+                    {
+                        if (t.IsCancellationRequested) throw new OperationCanceledException(t);
+                        continue;
+                    }
+                    if (msgs.Length == 0) continue;
+
+                    string key = svc.Origin + "|" + sid;
+                    long lastEv;
+                    if (!_state.handled.TryGetValue(key, out lastEv)) lastEv = 0;
+
+                    int streak;
+                    if (_state.streaks.TryGetValue(key, out streak) && streak > 0)
+                    {
+                        bool succeeded = false;
+                        foreach (object mo in msgs)
+                        {
+                            Dictionary<string, object> md = AsDict(mo);
+                            if (md == null) continue;
+                            if (AsString(Get(md, "type")) == "idle" && AsString(Get(md, "outcome")) == "succeeded")
+                            {
+                                Dictionary<string, object> tm = AsDict(Get(md, "time"));
+                                long ct = tm != null ? ToLong(Get(tm, "created")) : 0;
+                                if (ct > lastEv) { succeeded = true; break; }
+                            }
+                        }
+                        if (succeeded) _state.streaks.Remove(key);
+                    }
+
+                    Dictionary<string, object> latest = null;
+                    long evTime = 0;
+                    foreach (object mo in msgs)
+                    {
+                        Dictionary<string, object> md = AsDict(mo);
+                        if (md == null) continue;
+                        Dictionary<string, object> err = AsDict(Get(md, "error"));
+                        if (err == null) continue;
+                        Dictionary<string, object> tm = AsDict(Get(md, "time"));
+                        long ct = tm != null ? ToLong(Get(tm, "created")) : 0;
+                        if (ct <= 0) continue;
+                        if (latest == null || ct > evTime) { latest = md; evTime = ct; }
+                    }
+                    if (latest == null) continue;
+                    if (evTime <= lastEv) continue;
+
+                    Dictionary<string, object> errDict = AsDict(Get(latest, "error"));
+                    if (!IsLimitError(errDict))
+                    {
+                        _state.handled[key] = evTime;
+                        continue;
+                    }
+                    if (evTime < _startedAt - _cfg.startGraceMinutes * 60000L)
+                    {
+                        _state.handled[key] = evTime;
+                        Logger.Write("limite antigo ignorado (" + FmtDateTime(evTime) + ") em " + svc.Label + " · " + ShortTitle(AsString(Get(s, "title")), sid));
+                        continue;
+                    }
+                    string qk = key + "@" + evTime;
+                    if (_queued.Contains(qk)) continue;
+                    _queued.Add(qk);
+                    _state.stats.detected++;
+                    string errType = AsString(Get(errDict, "type"));
+                    Logger.Write("limite detectado: " + svc.Label + " · " + ShortTitle(AsString(Get(s, "title")), sid) + " · " + (errType ?? "erro") + " · " + Truncate(AsString(Get(errDict, "message")) ?? "", 90));
+                    Dictionary<string, object> model = AsDict(Get(latest, "model"));
+                    if (model == null) model = AsDict(Get(s, "model"));
+                    if (model == null) model = new Dictionary<string, object>();
+                    EventItem ev = new EventItem();
+                    ev.Key = key; ev.Qk = qk; ev.Svc = svc; ev.SessionId = sid;
+                    ev.Title = AsString(Get(s, "title")) ?? "";
+                    ev.Error = errDict; ev.Time = evTime; ev.Model = model;
+                    _queue.Enqueue(ev);
+                    RaiseNotify("Limite gratuito detectado", svc.Label + " — " + ShortTitle(AsString(Get(s, "title")), sid));
+                }
+            }
+        }
+
+        static bool HasUserAfter(object[] msgs, long time)
+        {
+            if (msgs == null) return false;
+            foreach (object mo in msgs)
+            {
+                Dictionary<string, object> md = AsDict(mo);
+                if (md == null) continue;
+                if (AsString(Get(md, "type")) != "user") continue;
+                Dictionary<string, object> tm = AsDict(Get(md, "time"));
+                long ct = tm != null ? ToLong(Get(tm, "created")) : 0;
+                if (ct > time) return true;
+            }
+            return false;
+        }
+
+        void RecordEvent(EventItem ev, string ip, string outcome)
+        {
+            string errType = ev.Error != null ? AsString(Get(ev.Error, "type")) : null;
+            if (string.IsNullOrEmpty(errType)) errType = "limite";
+            _state.lastEvents.Add(new StateEvent
+            {
+                at = Now(),
+                service = ev.Svc.Label,
+                session = ev.SessionId,
+                title = ShortTitle(ev.Title, ev.SessionId),
+                error = errType,
+                ip = ip ?? "",
+                outcome = outcome
+            });
+            if (_state.lastEvents.Count > 20) _state.lastEvents.RemoveRange(0, _state.lastEvents.Count - 20);
+        }
+
+        // ---------- travas de limite do provedor ----------
+        List<string> LimitFiles()
+        {
+            List<string> files = new List<string>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Action<string> add = delegate(string f)
+            {
+                if (string.IsNullOrEmpty(f)) return;
+                try { string full = Path.GetFullPath(f); if (seen.Add(full)) files.Add(full); } catch { }
+            };
+            foreach (string f in _cfg.limitsFiles) add(f);
+            add(Environment.GetEnvironmentVariable("SPIKERCODE_LIMITS_FILE"));
+            string env = Environment.GetEnvironmentVariable("AUTOWARP_LIMITS_FILES");
+            if (!string.IsNullOrEmpty(env)) foreach (string part in env.Split(';')) add(part.Trim());
+            if (_cfg.discovery != "listed")
+            {
+                try
+                {
+                    foreach (string app in Directory.GetDirectories(Paths.AppData))
+                    {
+                        add(Path.Combine(app, "state", "provider-limits.json"));
+                        add(Path.Combine(app, "xdg", "state", "provider-limits.json"));
+                    }
+                }
+                catch { }
+                add(Path.Combine(Paths.Home, ".local", "state", "opencode", "provider-limits.json"));
+                add(Path.Combine(Paths.Home, ".config", "opencode", "provider-limits.json"));
+            }
+            List<string> existing = new List<string>();
+            foreach (string f in files) { try { if (File.Exists(f)) existing.Add(f); } catch { } }
+            return existing;
+        }
+
+        void ClearProviderLimits(string providerID)
+        {
+            if (string.IsNullOrEmpty(providerID)) return;
+            long now = Now();
+            foreach (string file in LimitFiles())
+            {
+                try
+                {
+                    Dictionary<string, object> raw = _js.DeserializeObject(File.ReadAllText(file, Encoding.UTF8)) as Dictionary<string, object>;
+                    if (raw == null) continue;
+                    if (ToLong(Get(raw, "version")) != 1) continue;
+                    object[] providers = AsArr(Get(raw, "providers"));
+                    if (providers == null) continue;
+                    List<object> keep = new List<object>();
+                    foreach (object po in providers)
+                    {
+                        Dictionary<string, object> p = AsDict(po);
+                        bool keepIt = false;
+                        if (p != null)
+                        {
+                            string pid = AsString(Get(p, "providerID"));
+                            long until = ToLong(Get(p, "until"));
+                            keepIt = !(pid == providerID && until > now);
+                        }
+                        if (keepIt) keep.Add(po);
+                    }
+                    if (keep.Count == providers.Length) continue;
+                    File.Copy(file, file + ".autowarp-bak", true);
+                    raw["providers"] = keep.ToArray();
+                    string tmp = file + "." + Process.GetCurrentProcess().Id + ".tmp";
+                    File.WriteAllText(tmp, _js.Serialize(raw), Paths.Utf8NoBom);
+                    try { File.Replace(tmp, file, null, true); }
+                    catch (Exception) { File.Copy(tmp, file, true); try { File.Delete(tmp); } catch { } }
+                    int removed = providers.Length - keep.Count;
+                    Logger.Write("trava de espera removida em " + file + " (provedor " + providerID + ", " + removed + " registro(s))");
+                }
+                catch (Exception e) { Logger.Write("aviso: não consegui limpar " + file + ": " + e.Message); }
+            }
+        }
+
+        // ---------- WARP ----------
+        static void AddEnv(List<string> list, string name)
+        {
+            string v = Environment.GetEnvironmentVariable(name);
+            if (!string.IsNullOrEmpty(v)) list.Add(v);
+        }
+
+        string FindWarpCli()
+        {
+            if (!string.IsNullOrEmpty(_cfg.warpCli)) return _cfg.warpCli;
+            List<string> roots = new List<string>();
+            AddEnv(roots, "ProgramW6432");
+            AddEnv(roots, "ProgramFiles");
+            roots.Add(@"C:\Program Files");
+            roots.Add(@"C:\Program Files (x86)");
+            foreach (string root in roots)
+            {
+                string file = Path.Combine(root, "Cloudflare", "Cloudflare WARP", "warp-cli.exe");
+                if (File.Exists(file)) return file;
+            }
+            return "";
+        }
+
+        static string QuoteArg(string s)
+        {
+            if (s == null) return "\"\"";
+            if (s.Length > 0 && s.IndexOfAny(new char[] { ' ', '\t', '\n', '\v', '"' }) < 0) return s;
+            StringBuilder sb = new StringBuilder("\"");
+            int bs = 0;
+            foreach (char c in s)
+            {
+                if (c == '\\') { bs++; continue; }
+                if (c == '"')
+                {
+                    sb.Append('\\', bs * 2 + 1);
+                    sb.Append('"');
+                    bs = 0;
+                    continue;
+                }
+                if (bs > 0) { sb.Append('\\', bs); bs = 0; }
+                sb.Append(c);
+            }
+            if (bs > 0) sb.Append('\\', bs * 2);
+            sb.Append('"');
+            return sb.ToString();
+        }
+
+        string WarpRun(CancellationToken t, int timeoutMs, params string[] args)
+        {
+            string cli = FindWarpCli();
+            if (cli.Length == 0) throw new Exception("warp-cli.exe não encontrado (Cloudflare WARP instalado?)");
+            List<string> all = new List<string>();
+            if (_cfg.warpArgs != null) foreach (string a in _cfg.warpArgs) all.Add(QuoteArg(a));
+            all.Add("--no-ansi");
+            foreach (string a in args) all.Add(QuoteArg(a));
+
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = cli;
+            psi.Arguments = string.Join(" ", all.ToArray());
+            psi.UseShellExecute = false;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            psi.CreateNoWindow = true;
+            StringBuilder stdout = new StringBuilder();
+            StringBuilder stderr = new StringBuilder();
+            using (Process proc = new Process())
+            {
+                proc.StartInfo = psi;
+                proc.OutputDataReceived += delegate(object s, DataReceivedEventArgs e) { if (e.Data != null) stdout.AppendLine(e.Data); };
+                proc.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e) { if (e.Data != null) stderr.AppendLine(e.Data); };
+                proc.Start();
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
+                long deadline = Now() + timeoutMs;
+                for (;;)
+                {
+                    if (proc.WaitForExit(100)) break;
+                    if (t.IsCancellationRequested) { try { proc.Kill(); } catch { } throw new OperationCanceledException(t); }
+                    if (Now() > deadline)
+                    {
+                        try { proc.Kill(); } catch { }
+                        throw new Exception("warp-cli não respondeu em " + (timeoutMs / 1000) + "s");
+                    }
+                }
+                proc.WaitForExit();
+                string outStr = stdout.ToString().Trim();
+                string errStr = stderr.ToString().Trim();
+                if (proc.ExitCode != 0)
+                {
+                    string detail = errStr.Length > 0 ? errStr : (outStr.Length > 0 ? outStr : ("código " + proc.ExitCode));
+                    throw new Exception(Truncate(detail, 300));
+                }
+                return outStr;
+            }
+        }
+
+        bool WarpConnected(CancellationToken t)
+        {
+            try { return Regex.IsMatch(WarpRun(t, 15000, "status"), @"Status update:\s*Connected\b", RegexOptions.IgnoreCase); }
+            catch (OperationCanceledException) { throw; }
+            catch { return false; }
+        }
+
+        async Task SleepInt(long ms, CancellationToken t)
+        {
+            long deadline = Now() + ms;
+            while (true)
+            {
+                if (t.IsCancellationRequested) throw new OperationCanceledException(t);
+                long left = deadline - Now();
+                if (left <= 0) return;
+                await Task.Delay((int)Math.Min(150, left), t).ConfigureAwait(false);
+            }
+        }
+
+        async Task WaitWarp(CancellationToken t, bool want, int ms)
+        {
+            long deadline = Now() + ms;
+            for (;;)
+            {
+                if (t.IsCancellationRequested) throw new OperationCanceledException(t);
+                if (WarpConnected(t) == want) return;
+                if (Now() > deadline) throw new Exception(want ? "o WARP não conectou a tempo" : "o WARP não desconectou a tempo");
+                await SleepInt(500, t).ConfigureAwait(false);
+            }
+        }
+
+        async Task<TraceInfo> TraceEgress(CancellationToken t, int timeoutMs)
+        {
+            try
+            {
+                using (CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(t))
+                {
+                    cts.CancelAfter(timeoutMs);
+                    using (HttpResponseMessage res = await _http.GetAsync(_cfg.ipProbeUrl, HttpCompletionOption.ResponseContentRead, cts.Token).ConfigureAwait(false))
+                    {
+                        if (!res.IsSuccessStatusCode) throw new Exception("verificação de IP retornou HTTP " + (int)res.StatusCode);
+                        string text = await res.Content.ReadAsStringAsync().ConfigureAwait(false);
+                        string ip = null;
+                        string warp = "";
+                        foreach (string rawLine in text.Split('\n'))
+                        {
+                            string line = rawLine.TrimEnd('\r');
+                            int i = line.IndexOf('=');
+                            if (i <= 0) continue;
+                            string k = line.Substring(0, i);
+                            string v = line.Substring(i + 1);
+                            if (k == "ip") ip = v;
+                            else if (k == "warp") warp = v;
+                        }
+                        if (string.IsNullOrEmpty(ip)) throw new Exception("resposta da verificação de IP sem campo ip");
+                        string w = warp.ToLowerInvariant();
+                        return new TraceInfo { IP = ip, Warp = w == "on" || w == "plus" };
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                if (t.IsCancellationRequested) throw new OperationCanceledException(t);
+                throw new Exception("tempo esgotado na verificação de IP");
+            }
+        }
+
+        async Task<RotateResult> RotateWarp(CancellationToken t)
+        {
+            string baseIp = "";
+            TraceInfo before = null;
+            try { before = await TraceEgress(t, 8000).ConfigureAwait(false); baseIp = before.IP; }
+            catch (Exception e)
+            {
+                if (t.IsCancellationRequested) throw new OperationCanceledException(t);
+                Logger.Write("aviso: não li o IP atual antes da troca (" + e.Message + ")");
+            }
+
+            bool connected = WarpConnected(t);
+            if (connected && before != null && !before.Warp && _cfg.ensureTunnelMode)
+            {
+                try
+                {
+                    WarpRun(t, 15000, "mode", "warp");
+                    Logger.Write("WARP estava conectado sem túnel (modo proxy/DoH); mudei para o modo túnel");
+                    try { WarpRun(t, 15000, "disconnect"); await WaitWarp(t, false, 15000).ConfigureAwait(false); } catch (Exception) { if (t.IsCancellationRequested) throw new OperationCanceledException(t); }
+                    WarpRun(t, 15000, "connect");
+                    await WaitWarp(t, true, 45000).ConfigureAwait(false);
+                    connected = true;
+                }
+                catch (Exception e)
+                {
+                    if (t.IsCancellationRequested) throw new OperationCanceledException(t);
+                    Logger.Write("aviso: não consegui pôr o WARP em modo túnel: " + e.Message);
+                }
+            }
+            if (!connected)
+            {
+                WarpRun(t, 15000, "connect");
+                await WaitWarp(t, true, 45000).ConfigureAwait(false);
+            }
+
+            TraceInfo cur = null;
+            for (int i = 0; i < 5; i++)
+            {
+                if (t.IsCancellationRequested) throw new OperationCanceledException(t);
+                try { TraceInfo e = await TraceEgress(t, 8000).ConfigureAwait(false); if (e.Warp) { cur = e; break; } }
+                catch (Exception) { if (t.IsCancellationRequested) throw new OperationCanceledException(t); }
+                await SleepInt(800, t).ConfigureAwait(false);
+            }
+            if (cur == null) throw new Exception("o tráfego não está saindo pelo WARP depois de conectar");
+            if (baseIp.Length == 0 || cur.IP != baseIp) return new RotateResult { IP = cur.IP, Attempts = 0 };
+
+            string last = cur.IP;
+            for (int attempt = 1; attempt <= _cfg.maxRotateAttempts; attempt++)
+            {
+                if (t.IsCancellationRequested) throw new OperationCanceledException(t);
+                WarpRun(t, 15000, "disconnect");
+                await WaitWarp(t, false, 15000).ConfigureAwait(false);
+                WarpRun(t, 15000, "connect");
+                await WaitWarp(t, true, 45000).ConfigureAwait(false);
+
+                TraceInfo egress = null;
+                string lastErr = null;
+                for (int i = 0; i < 5; i++)
+                {
+                    try
+                    {
+                        TraceInfo e = await TraceEgress(t, 8000).ConfigureAwait(false);
+                        if (e.Warp) { egress = e; break; }
+                        lastErr = "tráfego ainda fora do WARP";
+                    }
+                    catch (Exception ex)
+                    {
+                        if (t.IsCancellationRequested) throw new OperationCanceledException(t);
+                        lastErr = ex.Message;
+                    }
+                    await SleepInt(800, t).ConfigureAwait(false);
+                }
+                if (egress == null)
+                {
+                    Logger.Write("WARP: verificação sem resposta na tentativa " + attempt + " (" + (lastErr ?? "sem detalhe") + ")");
+                    await SleepInt(1500, t).ConfigureAwait(false);
+                    continue;
+                }
+                if (egress.IP != baseIp) return new RotateResult { IP = egress.IP, Attempts = attempt };
+                last = egress.IP;
+                await SleepInt(1000 + attempt * 200, t).ConfigureAwait(false);
+            }
+            throw new Exception("o WARP reconectou " + _cfg.maxRotateAttempts + " vezes e voltou sempre o mesmo IP (" + last + ")");
+        }
+
+        // ---------- continuação ----------
+        async Task WaitIdle(Service svc, string sid, int ms, CancellationToken t)
+        {
+            long deadline = Now() + ms;
+            for (;;)
+            {
+                if (t.IsCancellationRequested) throw new OperationCanceledException(t);
+                try
+                {
+                    ApiResp res = await Api(svc, "GET", "/api/session/" + sid, null, 5000, t).ConfigureAwait(false);
+                    if (res.Json != null)
+                    {
+                        Dictionary<string, object> s = AsDict(Get(AsDict(res.Json), "data"));
+                        if (s == null) s = AsDict(res.Json);
+                        if (s != null)
+                        {
+                            Dictionary<string, object> tm = AsDict(Get(s, "time"));
+                            long busy = tm != null ? ToLong(Get(tm, "busy")) : 0;
+                            long idle = tm != null ? ToLong(Get(tm, "idle")) : 0;
+                            if (!(busy > idle)) return;
+                        }
+                    }
+                }
+                catch (OperationCanceledException) { if (t.IsCancellationRequested) throw; }
+                catch { }
+                if (Now() > deadline) return;
+                await SleepInt(700, t).ConfigureAwait(false);
+            }
+        }
+
+        async Task HandleEvent(EventItem ev, CancellationToken t)
+        {
+            string tag = ev.Svc.Label + " · " + ShortTitle(ev.Title, ev.SessionId);
+            string streakKey = ev.Key;
+            string providerID = AsString(Get(ev.Model, "providerID"));
+            if (string.IsNullOrEmpty(providerID)) providerID = null;
+            bool done = false;
+            try
+            {
+                object[] pre = await LatestMessages(ev.Svc, ev.SessionId, 8, t).ConfigureAwait(false);
+                if (HasUserAfter(pre, ev.Time))
+                {
+                    Logger.Write(tag + ": já existe mensagem nova depois do erro; nada a fazer");
+                    RecordEvent(ev, "", "ignorado (usuário continuou)");
+                    done = true;
+                    return;
+                }
+
+                ClearProviderLimits(providerID);
+
+                int streak = 0;
+                _state.streaks.TryGetValue(streakKey, out streak);
+                if (streak > 0)
+                {
+                    long wait = Math.Min(60000L, 2000L * (long)Math.Pow(2, Math.Min(streak, 5)));
+                    Logger.Write(tag + ": limite voltou (" + streak + " continuação(ões) anteriores); aguardando " + (wait / 1000) + "s");
+                    await SleepInt(wait, t).ConfigureAwait(false);
+                }
+                if (t.IsCancellationRequested) return;
+
+                string ip = "";
+                if (_lastRotationAt != 0 && Now() - _lastRotationAt < _cfg.rotateCooldownMs)
+                {
+                    ip = _lastRotationIp;
+                    Logger.Write(tag + ": usando o IP novo recém-trocado (" + ip + ")");
+                }
+                else
+                {
+                    for (;;)
+                    {
+                        if (t.IsCancellationRequested) return;
+                        try
+                        {
+                            RotateResult r = await RotateWarp(t).ConfigureAwait(false);
+                            ip = r.IP;
+                            _lastRotationAt = Now();
+                            _lastRotationIp = ip;
+                            _state.stats.rotations++;
+                            Logger.Write(tag + ": WARP reconectado com IP novo " + ip + " (" + r.Attempts + " reconexão(ões) até mudar)");
+                            break;
+                        }
+                        catch (OperationCanceledException) { if (t.IsCancellationRequested) return; throw; }
+                        catch (Exception e)
+                        {
+                            _state.stats.failures++;
+                            Logger.Write(tag + ": troca de IP falhou: " + e.Message + "; tento de novo em " + (_cfg.rotateFailWaitMs / 1000) + "s");
+                            await SleepInt(_cfg.rotateFailWaitMs, t).ConfigureAwait(false);
+                        }
+                    }
+                }
+                if (t.IsCancellationRequested) return;
+
+                object[] after;
+                try { after = await LatestMessages(ev.Svc, ev.SessionId, 8, t).ConfigureAwait(false); }
+                catch (OperationCanceledException) { if (t.IsCancellationRequested) return; throw; }
+                catch { after = new object[0]; }
+                if (HasUserAfter(after, ev.Time))
+                {
+                    Logger.Write(tag + ": usuário continuou durante a troca; continuação não enviada");
+                    RecordEvent(ev, ip, "ignorado (usuário continuou)");
+                    done = true;
+                    return;
+                }
+
+                long loggedFail = 0;
+                for (;;)
+                {
+                    if (t.IsCancellationRequested) return;
+                    await WaitIdle(ev.Svc, ev.SessionId, 20000, t).ConfigureAwait(false);
+                    ClearProviderLimits(providerID);
+                    try
+                    {
+                        Dictionary<string, object> payload = new Dictionary<string, object>();
+                        payload["text"] = _cfg.continuation;
+                        ApiResp res = await Api(ev.Svc, "POST", "/api/session/" + ev.SessionId + "/prompt", _js.Serialize(payload), 20000, t).ConfigureAwait(false);
+                        if (res.Ok)
+                        {
+                            _state.stats.continuations++;
+                            _state.streaks[streakKey] = streak + 1;
+                            Logger.Write(tag + ": continuação enviada com o IP " + ip);
+                            RecordEvent(ev, ip, "continuação enviada");
+                            RaiseNotify("Continuação enviada", ShortTitle(ev.Title, ev.SessionId) + " · IP " + ip);
+                            done = true;
+                            break;
+                        }
+                        if (Now() - loggedFail > 30000)
+                        {
+                            Logger.Write(tag + ": envio recusado (HTTP " + res.Status + " " + Truncate(res.Text ?? "", 140) + "); tento de novo");
+                            loggedFail = Now();
+                        }
+                    }
+                    catch (OperationCanceledException) { if (t.IsCancellationRequested) return; throw; }
+                    catch (Exception e)
+                    {
+                        if (Now() - loggedFail > 30000)
+                        {
+                            Logger.Write(tag + ": envio falhou (" + e.Message + "); tento de novo");
+                            loggedFail = Now();
+                        }
+                    }
+                    await SleepInt(5000, t).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) { return; }
+            catch (Exception e) { Logger.Write(tag + ": erro inesperado ao tratar o limite: " + e.Message); }
+            finally
+            {
+                if (done) _state.handled[ev.Key] = ev.Time;
+                _queued.Remove(ev.Qk);
+            }
+        }
+
+        // ---------- laço principal ----------
+        public async Task RunAsync(CancellationToken t)
+        {
+            _startedAt = Now();
+            long lastDiscover = 0;
+            Logger.Write("AutoWARP " + Version + " iniciado (pid " + Process.GetCurrentProcess().Id + ")");
+            try
+            {
+                while (!t.IsCancellationRequested)
+                {
+                    long now = Now();
+                    if (now - lastDiscover > _cfg.discoveryTtlMs)
+                    {
+                        try
+                        {
+                            Dictionary<string, Service> next = await Discover(t).ConfigureAwait(false);
+                            foreach (Service s in next.Values)
+                            {
+                                if (!_services.ContainsKey(s.Origin))
+                                    Logger.Write("serviço vigiado: " + s.Label + " v" + s.Version + " em " + s.Origin + " (" + MakeRelative(Paths.Home, s.File) + ")");
+                            }
+                            foreach (string o in _services.Keys.ToList())
+                                if (!next.ContainsKey(o)) Logger.Write("serviço saiu: " + o);
+                            _services.Clear();
+                            foreach (KeyValuePair<string, Service> kv in next) _services[kv.Key] = kv.Value;
+                            List<StateService> list = new List<StateService>();
+                            foreach (Service s in _services.Values) list.Add(new StateService { label = s.Label, origin = s.Origin, version = s.Version });
+                            _state.services = list;
+                            WatchedServices = _services.Count;
+                            lastDiscover = now;
+                            RaiseStatus();
+                        }
+                        catch (Exception e)
+                        {
+                            if (t.IsCancellationRequested) throw new OperationCanceledException(t);
+                            Logger.Write("erro na descoberta de serviços: " + e.Message);
+                        }
+                    }
+
+                    try { await Scan(t).ConfigureAwait(false); }
+                    catch (Exception e)
+                    {
+                        if (t.IsCancellationRequested) throw new OperationCanceledException(t);
+                        Logger.Write("erro na varredura: " + e.Message);
+                    }
+
+                    while (_queue.Count > 0 && !t.IsCancellationRequested)
+                    {
+                        EventItem ev = _queue.Dequeue();
+                        await HandleEvent(ev, t).ConfigureAwait(false);
+                    }
+
+                    _state.heartbeat = Now();
+                    long cutoff = Now() - 30L * 86400000L;
+                    List<string> stale = new List<string>();
+                    foreach (KeyValuePair<string, long> kv in _state.handled) if (!(kv.Value > cutoff)) stale.Add(kv.Key);
+                    foreach (string k in stale) _state.handled.Remove(k);
+                    SaveState();
+                    await SleepInt(_cfg.pollMs, t).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception e) { Logger.Write("erro inesperado no vigia: " + e.Message); }
+        }
+    }
+
+    internal sealed class TrayContext : ApplicationContext
+    {
+        const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        const string RunValueName = "AutoWARP";
+
+        readonly NotifyIcon _tray;
+        readonly ContextMenuStrip _menu;
+        readonly ToolStripMenuItem _miStatus;
+        readonly ToolStripMenuItem _miToggle;
+        readonly ToolStripMenuItem _miStartup;
+        readonly Icon _iconOn;
+        readonly Icon _iconOff;
+        readonly JavaScriptSerializer _js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+        readonly Engine _engine;
+        readonly Control _anchor;
+        CancellationTokenSource _cts;
+        Task _worker;
+        volatile bool _enabled;
+        bool _exiting;
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        static extern bool DestroyIcon(IntPtr handle);
+
+        public TrayContext()
+        {
+            Logger.Dir = Paths.StateDir;
+            _anchor = new Control();
+            _anchor.CreateControl();
+
+            AppConfig cfg = AppConfig.Load(Paths.ConfigFile, _js);
+            _engine = new Engine(cfg, LoadState());
+            _engine.Notify += OnEngineNotify;
+            _engine.StatusChanged += OnEngineStatus;
+
+            Icon exeIcon = null;
+            try { exeIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+            if (exeIcon == null) exeIcon = SystemIcons.Application;
+            _iconOn = (Icon)exeIcon.Clone();
+            _iconOff = MakeGrayIcon(_iconOn);
+
+            _menu = new ContextMenuStrip();
+            _miStatus = new ToolStripMenuItem("AutoWARP");
+            _miStatus.Enabled = false;
+            try { _miStatus.Font = new Font(_miStatus.Font, FontStyle.Bold); } catch { }
+            _miToggle = new ToolStripMenuItem("Desativar");
+            _miToggle.Click += delegate { SetEnabled(!_enabled); };
+            ToolStripMenuItem miLog = new ToolStripMenuItem("Abrir log");
+            miLog.Click += delegate { OpenLog(); };
+            ToolStripMenuItem miDir = new ToolStripMenuItem("Abrir pasta de dados");
+            miDir.Click += delegate { OpenDir(); };
+            _miStartup = new ToolStripMenuItem("Iniciar com o Windows");
+            _miStartup.Click += delegate { SetStartup(!IsStartup()); RefreshUi(); };
+            ToolStripMenuItem miExit = new ToolStripMenuItem("Sair");
+            miExit.Click += delegate { ExitApp(); };
+            _menu.Items.Add(_miStatus);
+            _menu.Items.Add(new ToolStripSeparator());
+            _menu.Items.Add(_miToggle);
+            _menu.Items.Add(miLog);
+            _menu.Items.Add(miDir);
+            _menu.Items.Add(new ToolStripSeparator());
+            _menu.Items.Add(_miStartup);
+            _menu.Items.Add(new ToolStripSeparator());
+            _menu.Items.Add(miExit);
+
+            _tray = new NotifyIcon();
+            _tray.Icon = _iconOn;
+            _tray.Text = "AutoWARP";
+            _tray.ContextMenuStrip = _menu;
+            _tray.DoubleClick += delegate { SetEnabled(!_enabled); };
+            _tray.BalloonTipClicked += delegate { OpenLog(); };
+            _tray.Visible = true;
+
+            try
+            {
+                if (IsStartup() && !StartupValueMatches()) SetStartup(true);
+            }
+            catch { }
+
+            try
+            {
+                SystemEvents.SessionEnding += delegate(object s, SessionEndingEventArgs e)
+                {
+                    try
+                    {
+                        if (_cts != null) _cts.Cancel();
+                        _engine.SaveState();
+                        Logger.Write("AutoWARP encerrado (logoff)");
+                    }
+                    catch { }
+                };
+            }
+            catch { }
+
+            SetEnabled(true);
+        }
+
+        State LoadState()
+        {
+            try
+            {
+                if (File.Exists(Paths.StateFile))
+                {
+                    State s = _js.Deserialize<State>(File.ReadAllText(Paths.StateFile, Encoding.UTF8));
+                    if (s != null && s.version == 1)
+                    {
+                        if (s.handled == null) s.handled = new Dictionary<string, long>();
+                        if (s.streaks == null) s.streaks = new Dictionary<string, int>();
+                        if (s.lastEvents == null) s.lastEvents = new List<StateEvent>();
+                        if (s.stats == null) s.stats = new StateStats();
+                        if (s.services == null) s.services = new List<StateService>();
+                        return s;
+                    }
+                }
+            }
+            catch (Exception e) { Logger.Write("aviso: state.json ilegível, começando limpo: " + e.Message); }
+            return new State();
+        }
+
+        static Icon MakeGrayIcon(Icon src)
+        {
+            try
+            {
+                using (Bitmap bmp = src.ToBitmap())
+                using (Bitmap gray = new Bitmap(bmp.Width, bmp.Height, PixelFormat.Format32bppArgb))
+                {
+                    using (Graphics g = Graphics.FromImage(gray))
+                    {
+                        ColorMatrix cm = new ColorMatrix(new float[][] {
+                            new float[] { 0.30f, 0.30f, 0.30f, 0, 0 },
+                            new float[] { 0.59f, 0.59f, 0.59f, 0, 0 },
+                            new float[] { 0.11f, 0.11f, 0.11f, 0, 0 },
+                            new float[] { 0, 0, 0, 0.55f, 0 },
+                            new float[] { 0, 0, 0, 0, 1 } });
+                        using (ImageAttributes ia = new ImageAttributes())
+                        {
+                            ia.SetColorMatrix(cm);
+                            g.DrawImage(bmp, new Rectangle(0, 0, bmp.Width, bmp.Height), 0, 0, bmp.Width, bmp.Height, GraphicsUnit.Pixel, ia);
+                        }
+                    }
+                    IntPtr h = gray.GetHicon();
+                    try
+                    {
+                        using (Icon tmp = Icon.FromHandle(h)) return (Icon)tmp.Clone();
+                    }
+                    finally { DestroyIcon(h); }
+                }
+            }
+            catch { return src; }
+        }
+
+        void Ui(Action a)
+        {
+            try
+            {
+                if (_exiting) return;
+                if (_anchor.InvokeRequired) _anchor.BeginInvoke(a);
+                else a();
+            }
+            catch { }
+        }
+
+        void OnEngineNotify(string title, string text)
+        {
+            if (Environment.GetEnvironmentVariable("AUTOWARP_NO_BALLOON") == "1") return;
+            Ui(delegate
+            {
+                if (_exiting) return;
+                try { _tray.ShowBalloonTip(4000, title, text, ToolTipIcon.Info); } catch { }
+            });
+        }
+
+        void OnEngineStatus()
+        {
+            Ui(delegate { RefreshUi(); });
+        }
+
+        void RefreshUi()
+        {
+            if (_exiting) return;
+            try
+            {
+                int n = _engine.WatchedServices;
+                string plural = n == 1 ? " serviço" : " serviços";
+                _tray.Icon = _enabled ? _iconOn : _iconOff;
+                string status = _enabled ? ("AutoWARP ativo — " + n + plural) : "AutoWARP desativado";
+                string tip = status;
+                if (tip.Length > 63) tip = tip.Substring(0, 63);
+                _tray.Text = tip;
+                _miStatus.Text = status;
+                _miToggle.Text = _enabled ? "Desativar" : "Ativar";
+                _miStartup.Checked = IsStartup();
+            }
+            catch { }
+        }
+
+        void SetEnabled(bool on)
+        {
+            if (_exiting) return;
+            bool alreadyOff = !on && _cts == null;
+            if (_enabled == on && !alreadyOff) { RefreshUi(); return; }
+            _enabled = on;
+            if (on) StartWorker(); else StopWorker();
+            RefreshUi();
+        }
+
+        void StartWorker()
+        {
+            Task prev = _worker;
+            CancellationTokenSource cts = new CancellationTokenSource();
+            _cts = cts;
+            CancellationToken token = cts.Token;
+            _worker = Task.Run(async delegate
+            {
+                if (prev != null)
+                {
+                    try { await Task.WhenAny(prev, Task.Delay(3000)).ConfigureAwait(false); } catch { }
+                }
+                await _engine.RunAsync(token).ConfigureAwait(false);
+            });
+        }
+
+        void StopWorker()
+        {
+            CancellationTokenSource cts = _cts;
+            _cts = null;
+            _worker = null;
+            if (cts != null) { try { cts.Cancel(); } catch { } }
+            Logger.Write("AutoWARP desativado pelo ícone");
+        }
+
+        void ExitApp()
+        {
+            if (_exiting) return;
+            _exiting = true;
+            try { if (_cts != null) _cts.Cancel(); } catch { }
+            try { if (_worker != null) _worker.Wait(2500); } catch { }
+            try { _engine.SaveState(); } catch { }
+            Logger.Write("AutoWARP encerrado");
+            try { _tray.Visible = false; _tray.Dispose(); } catch { }
+            try { _menu.Dispose(); } catch { }
+            try { _anchor.Dispose(); } catch { }
+            ExitThread();
+        }
+
+        void OpenLog()
+        {
+            try
+            {
+                if (File.Exists(Paths.LogFile))
+                {
+                    ProcessStartInfo psi = new ProcessStartInfo("notepad.exe", "\"" + Paths.LogFile + "\"");
+                    psi.UseShellExecute = false;
+                    Process.Start(psi);
+                }
+                else OpenDir();
+            }
+            catch { }
+        }
+
+        void OpenDir()
+        {
+            try
+            {
+                Directory.CreateDirectory(Paths.StateDir);
+                Process.Start("explorer.exe", "\"" + Paths.StateDir + "\"");
+            }
+            catch { }
+        }
+
+        static bool IsStartup()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKeyPath, false))
+                {
+                    if (k == null) return false;
+                    string v = k.GetValue(RunValueName) as string;
+                    return !string.IsNullOrEmpty(v);
+                }
+            }
+            catch { return false; }
+        }
+
+        static bool StartupValueMatches()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKeyPath, false))
+                {
+                    if (k == null) return false;
+                    string v = k.GetValue(RunValueName) as string;
+                    return v == "\"" + Application.ExecutablePath + "\"";
+                }
+            }
+            catch { return false; }
+        }
+
+        void SetStartup(bool on)
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKeyPath))
+                {
+                    if (k == null) return;
+                    if (on) k.SetValue(RunValueName, "\"" + Application.ExecutablePath + "\"");
+                    else k.DeleteValue(RunValueName, false);
+                }
+                Logger.Write(on ? "início com o Windows ligado" : "início com o Windows desligado");
+            }
+            catch (Exception e) { Logger.Write("aviso: não consegui alterar o início com o Windows: " + e.Message); }
+        }
+    }
+
+    internal static class Program
+    {
+        [STAThread]
+        static void Main(string[] args)
+        {
+            bool created;
+            using (Mutex mutex = new Mutex(true, @"Local\AutoWarpTray", out created))
+            {
+                if (!created) return;
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+                Application.ThreadException += delegate(object s, ThreadExceptionEventArgs e)
+                {
+                    try { Logger.Write("erro de interface: " + e.Exception.Message); } catch { }
+                };
+                AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e)
+                {
+                    try { Logger.Write("erro não tratado: " + e.ExceptionObject); } catch { }
+                };
+                TrayContext ctx = new TrayContext();
+                Application.Run(ctx);
+            }
+        }
+    }
+}

@@ -10,7 +10,27 @@ Só usa a biblioteca padrão do Node. Nada é enviado para fora da máquina tira
 - Cloudflare WARP instalado e com o cliente (`warp-cli`). No Windows o caminho padrão é `C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe`; no macOS/Linux o `warp-cli` precisa estar no `PATH`.
 - Um ou mais apps da família OpenCode abertos com o serviço local ativo (é ele que o app e o terminal usam; o AutoWARP conversa com esse serviço). O SpikerCode tem um passo extra: a trava de espera em `provider-limits.json` é limpa antes do reenvio.
 
-## Instalação
+## Baixar o executável (Windows, sem instalar nada)
+
+Baixe o **AutoWarp.exe** em [Releases](https://github.com/ckfranckk/autowarp/releases/latest) e abra com dois cliques. Não aparece janela: o ícone entra na bandeja do sistema (perto do relógio, junto dos apps em segundo plano) e o vigia já começa **ativo**.
+
+- Ícone ciano = ativo. Cinza = desativado.
+- Botão direito no ícone: **Desativar/Ativar**, **Abrir log**, **Abrir pasta de dados**, **Iniciar com o Windows**, **Sair**.
+- Duplo clique no ícone alterna ativar/desativar.
+- Para sair de vez: botão direito → **Sair**.
+- Não precisa de Node nem de runtime extra: usa o .NET Framework 4.x que já vem no Windows 10/11. Só o [Cloudflare WARP](https://1.1.1.1/) instalado é obrigatório.
+- Usa os mesmos arquivos de estado/log/config da versão CLI (`%LOCALAPPDATA%\autowarp\`). Não rode o `AutoWarp.exe` e o daemon Node ao mesmo tempo.
+
+Para compilar você mesmo:
+
+```powershell
+python tools\make_icon.py
+powershell -ExecutionPolicy Bypass -File exe\build.ps1
+```
+
+Gera `dist\AutoWarp.exe` (csc do Visual Studio Build Tools ou o `csc.exe` do .NET Framework 4.x; fonte em `exe\AutowarpTray.cs`, só bibliotecas do próprio Windows).
+
+## Instalação (CLI em Node)
 
 ```bash
 git clone https://github.com/ckfranckk/autowarp.git
@@ -95,10 +115,11 @@ Cada arquivo é testado com `GET /api/info` (Basic `opencode:<password>`); só e
 ## Teste
 
 ```bash
-node test/selftest.mjs
+node test/selftest.mjs      # daemon CLI (Node) — 29 verificações
+node test/exe-selftest.mjs  # AutoWarp.exe (precisa de dist/AutoWarp.exe) — 18 verificações
 ```
 
-Sobe um serviço OpenCode falso e um `warp-cli` falso (IPs roteirizados) e verifica 29 pontos: envio da continuação só depois do IP novo, insistência até o IP mudar, trava de limite removida, estado gravado, reinício sem duplicar, WARP desligado sendo ligado, WARP em modo proxy sendo posto em modo túnel, limite repetido exigindo nova troca e erro de sobrecarga ignorado.
+Os dois sobem um serviço OpenCode falso e um `warp-cli` falso (IPs roteirizados): continuação só depois do IP novo, insistência até o IP mudar, trava de limite removida, estado gravado, reinício sem duplicar, WARP desligado sendo ligado, WARP em modo proxy sendo posto em modo túnel, limite repetido exigindo nova troca e erro de sobrecarga ignorado.
 
 ## Licença
 
