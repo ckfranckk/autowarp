@@ -25,9 +25,9 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("AutoWARP")]
 [assembly: System.Reflection.AssemblyProduct("AutoWARP")]
 [assembly: System.Reflection.AssemblyDescription("Troca o IP do Cloudflare WARP e reenvia a continuação no limite gratuito")]
-[assembly: System.Reflection.AssemblyVersion("1.0.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.1.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.1")]
+[assembly: System.Reflection.AssemblyVersion("2.0.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.0.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("2.0.0")]
 
 namespace AutoWarp
 {
@@ -256,7 +256,7 @@ namespace AutoWarp
 
     internal sealed class Engine
     {
-        public const string Version = "1.0.1";
+        public const string Version = "2.0.0";
 
         static readonly string[] LimitPatterns = new string[] {
             @"provider\.free-limit",
@@ -283,7 +283,7 @@ namespace AutoWarp
         string _lastRotationIp = "";
         public volatile int WatchedServices;
 
-        public event Action<string, string> Notify;
+        public event Action<string, string, string> Notify;
         public event Action StatusChanged;
 
         public Engine(AppConfig cfg, State state)
@@ -302,10 +302,10 @@ namespace AutoWarp
             }
         }
 
-        void RaiseNotify(string title, string text)
+        void RaiseNotify(string title, string text, string kind)
         {
-            Action<string, string> h = Notify;
-            if (h != null) { try { h(title, text); } catch { } }
+            Action<string, string, string> h = Notify;
+            if (h != null) { try { h(title, text, kind); } catch { } }
         }
         void RaiseStatus()
         {
@@ -721,7 +721,7 @@ namespace AutoWarp
                     ev.Title = AsString(Get(s, "title")) ?? "";
                     ev.Error = errDict; ev.Time = evTime; ev.Model = model;
                     _queue.Enqueue(ev);
-                    RaiseNotify("Limite gratuito detectado", svc.Label + " — " + ShortTitle(AsString(Get(s, "title")), sid));
+                    RaiseNotify("Limite gratuito detectado", svc.Label + " — " + ShortTitle(AsString(Get(s, "title")), sid), "info");
                 }
             }
         }
@@ -1147,9 +1147,16 @@ namespace AutoWarp
                 }
                 else
                 {
+                    bool rotationNotified = false;
+                    bool failureNotified = false;
                     for (;;)
                     {
                         if (t.IsCancellationRequested) return;
+                        if (!rotationNotified)
+                        {
+                            rotationNotified = true;
+                            RaiseNotify("Rotacionando IP...", ShortTitle(ev.Title, ev.SessionId), "working");
+                        }
                         try
                         {
                             RotateResult r = await RotateWarp(t).ConfigureAwait(false);
@@ -1158,6 +1165,7 @@ namespace AutoWarp
                             _lastRotationIp = ip;
                             _state.stats.rotations++;
                             Logger.Write(tag + ": WARP reconectado com IP novo " + ip + " (" + r.Attempts + " reconexão(ões) até mudar)");
+                            RaiseNotify("IP rotacionado", "Novo IP: " + ip, "ok");
                             break;
                         }
                         catch (OperationCanceledException) { if (t.IsCancellationRequested) return; throw; }
@@ -1165,6 +1173,11 @@ namespace AutoWarp
                         {
                             _state.stats.failures++;
                             Logger.Write(tag + ": troca de IP falhou: " + e.Message + "; tento de novo em " + (_cfg.rotateFailWaitMs / 1000) + "s");
+                            if (!failureNotified)
+                            {
+                                failureNotified = true;
+                                RaiseNotify("Falha ao rotacionar IP", Truncate(e.Message, 90), "err");
+                            }
                             await SleepInt(_cfg.rotateFailWaitMs, t).ConfigureAwait(false);
                         }
                     }
@@ -1200,7 +1213,7 @@ namespace AutoWarp
                             _state.streaks[streakKey] = streak + 1;
                             Logger.Write(tag + ": continuação enviada com o IP " + ip);
                             RecordEvent(ev, ip, "continuação enviada");
-                            RaiseNotify("Continuação enviada", ShortTitle(ev.Title, ev.SessionId) + " · IP " + ip);
+                            RaiseNotify("Continuação enviada", ShortTitle(ev.Title, ev.SessionId) + " · IP " + ip, "ok");
                             done = true;
                             break;
                         }
@@ -1297,6 +1310,199 @@ namespace AutoWarp
         }
     }
 
+    // Aviso pequeno no canto inferior direito da tela: aparece só quando há algo para
+    // mostrar (troca de IP iniciada/concluída, erro etc.) e some sozinho. Não rouba foco.
+    internal sealed class ToastForm : Form
+    {
+        const int WS_EX_NOACTIVATE = 0x08000000;
+        const int WS_EX_TOOLWINDOW = 0x00000080;
+
+        readonly System.Windows.Forms.Timer _timer;
+        readonly Font _titleFont;
+        readonly Font _subFont;
+        string _title = "";
+        string _sub = "";
+        Color _accent = Color.FromArgb(56, 189, 248);
+        int _phase; // 0 oculto, 1 aparecendo, 2 visível, 3 sumindo
+        double _opacity;
+        long _expiresAt;
+        int _accentWidth = 5;
+        Rectangle _titleRect;
+        Rectangle _subRect;
+
+        public ToastForm()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            ControlBox = false;
+            MinimizeBox = false;
+            MaximizeBox = false;
+            Text = "AutoWARP";
+            Cursor = Cursors.Hand;
+            BackColor = Color.FromArgb(27, 28, 32);
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            _titleFont = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+            _subFont = new Font("Segoe UI", 8.5f, FontStyle.Regular);
+            _timer = new System.Windows.Forms.Timer();
+            _timer.Interval = 33;
+            _timer.Tick += delegate { OnTick(); };
+            _phase = 0;
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+                return cp;
+            }
+        }
+
+        static long NowMs()
+        {
+            return (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
+        }
+
+        static float DpiScale()
+        {
+            try
+            {
+                using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) return g.DpiX / 96f;
+            }
+            catch { return 1f; }
+        }
+
+        public void ShowToast(string title, string sub, string kind)
+        {
+            _title = title ?? "";
+            _sub = sub ?? "";
+            string k = (kind ?? "info").ToLowerInvariant();
+            int ms;
+            if (k == "ok") { _accent = Color.FromArgb(34, 197, 94); ms = 4000; }
+            else if (k == "err" || k == "error") { _accent = Color.FromArgb(239, 68, 68); ms = 5000; }
+            else if (k == "working") { _accent = Color.FromArgb(56, 189, 248); ms = 120000; }
+            else { _accent = Color.FromArgb(245, 158, 11); ms = 3500; }
+            _expiresAt = NowMs() + ms;
+
+            LayoutToast();
+            bool wasVisible = Visible && _phase != 0;
+            if (!wasVisible) { _opacity = 0; Opacity = 0; }
+            if (!Visible) Show();
+            _phase = _opacity >= 1.0 ? 2 : 1;
+            Invalidate();
+            _timer.Start();
+        }
+
+        public void HideToast()
+        {
+            _phase = 0;
+            try { _timer.Stop(); } catch { }
+            try { Opacity = 0; } catch { }
+            if (Visible) Hide();
+        }
+
+        void LayoutToast()
+        {
+            float s = DpiScale();
+            int accentW = Math.Max(3, (int)Math.Round(5f * s));
+            int padX = Math.Max(8, (int)Math.Round(13f * s));
+            int padY = Math.Max(6, (int)Math.Round(9f * s));
+            int gap = Math.Max(1, (int)Math.Round(2f * s));
+            int maxText = Math.Max(120, (int)Math.Round(330f * s));
+            int minWidth = Math.Max(150, (int)Math.Round(200f * s));
+
+            Size ts = string.IsNullOrEmpty(_title) ? Size.Empty : TextRenderer.MeasureText(_title, _titleFont, new Size(4000, 1000), TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            Size ss = string.IsNullOrEmpty(_sub) ? Size.Empty : TextRenderer.MeasureText(_sub, _subFont, new Size(4000, 1000), TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            int textW = Math.Max(ts.Width, ss.Width);
+            if (textW > maxText) textW = maxText;
+            int width = accentW + padX * 2 + textW;
+            if (width < minWidth) width = minWidth;
+
+            int titleH = string.IsNullOrEmpty(_title) ? 0 : ts.Height;
+            int subH = string.IsNullOrEmpty(_sub) ? 0 : ss.Height;
+            int height = padY * 2 + titleH + (subH > 0 ? gap + subH : 0);
+            int minHeight = (int)Math.Round(32f * s);
+            if (height < minHeight) height = minHeight;
+
+            _accentWidth = accentW;
+            int x = accentW + padX;
+            int y = padY;
+            int w = width - accentW - padX * 2;
+            _titleRect = new Rectangle(x, y, Math.Max(0, w), titleH);
+            y += titleH + (subH > 0 ? gap : 0);
+            _subRect = new Rectangle(x, y, Math.Max(0, w), subH);
+
+            Size = new Size(width, height);
+            Screen sc = Screen.PrimaryScreen;
+            Rectangle wa = sc != null ? sc.WorkingArea : new Rectangle(0, 0, 1280, 720);
+            int margin = Math.Max(8, (int)Math.Round(12f * s));
+            Location = new Point(wa.Right - width - margin, wa.Bottom - height - margin);
+        }
+
+        void OnTick()
+        {
+            if (_phase == 1)
+            {
+                _opacity += 0.22;
+                if (_opacity >= 1.0) { _opacity = 1.0; _phase = 2; }
+                try { Opacity = _opacity; } catch { }
+            }
+            else if (_phase == 2)
+            {
+                if (NowMs() >= _expiresAt) _phase = 3;
+            }
+            else if (_phase == 3)
+            {
+                _opacity -= 0.18;
+                if (_opacity <= 0)
+                {
+                    _opacity = 0;
+                    try { Opacity = 0; } catch { }
+                    _phase = 0;
+                    try { _timer.Stop(); } catch { }
+                    Hide();
+                }
+                else { try { Opacity = _opacity; } catch { } }
+            }
+            else
+            {
+                try { _timer.Stop(); } catch { }
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            Graphics g = e.Graphics;
+            Rectangle r = ClientRectangle;
+            using (SolidBrush bg = new SolidBrush(BackColor)) g.FillRectangle(bg, r);
+            using (Pen p = new Pen(Color.FromArgb(58, 60, 66))) g.DrawRectangle(p, 0, 0, r.Width - 1, r.Height - 1);
+            using (SolidBrush ac = new SolidBrush(_accent)) g.FillRectangle(ac, 0, 0, _accentWidth, r.Height);
+            if (_titleRect.Width > 0 && _titleRect.Height > 0)
+                TextRenderer.DrawText(g, _title, _titleFont, _titleRect, Color.FromArgb(246, 247, 249),
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+            if (_subRect.Width > 0 && _subRect.Height > 0)
+                TextRenderer.DrawText(g, _sub, _subFont, _subRect, Color.FromArgb(190, 193, 200),
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                try { _timer.Stop(); _timer.Dispose(); } catch { }
+                try { _titleFont.Dispose(); } catch { }
+                try { _subFont.Dispose(); } catch { }
+            }
+            base.Dispose(disposing);
+        }
+    }
+
     internal sealed class TrayContext : ApplicationContext
     {
         const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -1307,6 +1513,8 @@ namespace AutoWarp
         readonly ToolStripMenuItem _miStatus;
         readonly ToolStripMenuItem _miToggle;
         readonly ToolStripMenuItem _miStartup;
+        readonly ToolStripMenuItem _miNotify;
+        readonly ToastForm _toast;
         readonly Icon _iconOn;
         readonly Icon _iconOff;
         readonly JavaScriptSerializer _js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
@@ -1315,6 +1523,7 @@ namespace AutoWarp
         CancellationTokenSource _cts;
         Task _worker;
         volatile bool _enabled;
+        bool _notifyEnabled;
         bool _exiting;
 
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
@@ -1330,6 +1539,9 @@ namespace AutoWarp
             _engine = new Engine(cfg, LoadState());
             _engine.Notify += OnEngineNotify;
             _engine.StatusChanged += OnEngineStatus;
+            _notifyEnabled = LoadNotifyPref(true);
+            _toast = new ToastForm();
+            _toast.Click += delegate { HideToast(); OpenLog(); };
 
             Icon exeIcon = null;
             try { exeIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
@@ -1347,6 +1559,8 @@ namespace AutoWarp
             miLog.Click += delegate { OpenLog(); };
             ToolStripMenuItem miDir = new ToolStripMenuItem("Abrir pasta de dados");
             miDir.Click += delegate { OpenDir(); };
+            _miNotify = new ToolStripMenuItem("Mostrar notificações");
+            _miNotify.Click += delegate { SetNotifications(!_notifyEnabled); RefreshUi(); };
             _miStartup = new ToolStripMenuItem("Iniciar com o Windows");
             _miStartup.Click += delegate { SetStartup(!IsStartup()); RefreshUi(); };
             ToolStripMenuItem miExit = new ToolStripMenuItem("Sair");
@@ -1357,6 +1571,7 @@ namespace AutoWarp
             _menu.Items.Add(miLog);
             _menu.Items.Add(miDir);
             _menu.Items.Add(new ToolStripSeparator());
+            _menu.Items.Add(_miNotify);
             _menu.Items.Add(_miStartup);
             _menu.Items.Add(new ToolStripSeparator());
             _menu.Items.Add(miExit);
@@ -1366,7 +1581,6 @@ namespace AutoWarp
             _tray.Text = "AutoWARP";
             _tray.ContextMenuStrip = _menu;
             _tray.DoubleClick += delegate { SetEnabled(!_enabled); };
-            _tray.BalloonTipClicked += delegate { OpenLog(); };
             _tray.Visible = true;
 
             try
@@ -1458,14 +1672,27 @@ namespace AutoWarp
             catch { }
         }
 
-        void OnEngineNotify(string title, string text)
+        void OnEngineNotify(string title, string text, string kind)
         {
             if (Environment.GetEnvironmentVariable("AUTOWARP_NO_BALLOON") == "1") return;
+            if (!_notifyEnabled) return;
             Ui(delegate
             {
-                if (_exiting) return;
-                try { _tray.ShowBalloonTip(4000, title, text, ToolTipIcon.Info); } catch { }
+                if (_exiting || !_notifyEnabled) return;
+                try { _toast.ShowToast(title, text, kind); } catch { }
             });
+        }
+
+        void HideToast()
+        {
+            try { _toast.HideToast(); } catch { }
+        }
+
+        void SetNotifications(bool on)
+        {
+            _notifyEnabled = on;
+            if (!on) HideToast();
+            SaveNotifyPref(on);
         }
 
         void OnEngineStatus()
@@ -1487,6 +1714,7 @@ namespace AutoWarp
                 _tray.Text = tip;
                 _miStatus.Text = status;
                 _miToggle.Text = _enabled ? "Desativar" : "Ativar";
+                _miNotify.Checked = _notifyEnabled;
                 _miStartup.Checked = IsStartup();
             }
             catch { }
@@ -1536,6 +1764,7 @@ namespace AutoWarp
             try { _engine.SaveState(); } catch { }
             Logger.Write("AutoWARP encerrado");
             try { _tray.Visible = false; _tray.Dispose(); } catch { }
+            try { _toast.Dispose(); } catch { }
             try { _menu.Dispose(); } catch { }
             try { _anchor.Dispose(); } catch { }
             ExitThread();
@@ -1607,6 +1836,47 @@ namespace AutoWarp
                 Logger.Write(on ? "início com o Windows ligado" : "início com o Windows desligado");
             }
             catch (Exception e) { Logger.Write("aviso: não consegui alterar o início com o Windows: " + e.Message); }
+        }
+
+        static string PrefsFile { get { return Path.Combine(Paths.StateDir, "prefs.json"); } }
+
+        bool LoadNotifyPref(bool def)
+        {
+            try
+            {
+                if (!File.Exists(PrefsFile)) return def;
+                Dictionary<string, object> raw = _js.DeserializeObject(File.ReadAllText(PrefsFile, Encoding.UTF8)) as Dictionary<string, object>;
+                if (raw != null)
+                {
+                    foreach (KeyValuePair<string, object> kv in raw)
+                        if (string.Equals(kv.Key, "notifications", StringComparison.OrdinalIgnoreCase) && kv.Value is bool) return (bool)kv.Value;
+                }
+            }
+            catch (Exception e) { Logger.Write("aviso: prefs.json ilegível: " + e.Message); }
+            return def;
+        }
+
+        void SaveNotifyPref(bool on)
+        {
+            try
+            {
+                Dictionary<string, object> raw = new Dictionary<string, object>();
+                if (File.Exists(PrefsFile))
+                {
+                    try { raw = _js.DeserializeObject(File.ReadAllText(PrefsFile, Encoding.UTF8)) as Dictionary<string, object>; } catch { raw = null; }
+                    if (raw == null) raw = new Dictionary<string, object>();
+                }
+                foreach (string k in new List<string>(raw.Keys))
+                    if (string.Equals(k, "notifications", StringComparison.OrdinalIgnoreCase)) raw.Remove(k);
+                raw["notifications"] = on;
+                Directory.CreateDirectory(Paths.StateDir);
+                string tmp = PrefsFile + "." + Process.GetCurrentProcess().Id + ".tmp";
+                File.WriteAllText(tmp, _js.Serialize(raw), Paths.Utf8NoBom);
+                try { File.Replace(tmp, PrefsFile, null, true); }
+                catch (Exception) { File.Copy(tmp, PrefsFile, true); try { File.Delete(tmp); } catch { } }
+                Logger.Write(on ? "notificações na tela ligadas" : "notificações na tela desligadas");
+            }
+            catch (Exception e) { Logger.Write("aviso: não consegui salvar prefs.json: " + e.Message); }
         }
     }
 

@@ -15,7 +15,9 @@ Só usa a biblioteca padrão do Node. Nada é enviado para fora da máquina tira
 Baixe o **AutoWarp.exe** em [Releases](https://github.com/ckfranckk/autowarp/releases/latest) e abra com dois cliques. Não aparece janela: o ícone entra na bandeja do sistema (perto do relógio, junto dos apps em segundo plano) e o vigia já começa **ativo**.
 
 - Ícone ciano = ativo. Cinza = desativado.
-- Botão direito no ícone: **Desativar/Ativar**, **Abrir log**, **Abrir pasta de dados**, **Iniciar com o Windows**, **Sair**.
+- Botão direito no ícone: **Desativar/Ativar**, **Abrir log**, **Abrir pasta de dados**, **Mostrar notificações**, **Iniciar com o Windows**, **Sair**.
+- Avisos pequenos no canto inferior direito da tela quando há algo a mostrar: **Rotacionando IP...**, **IP rotacionado** (com o novo IP) ou **Falha ao rotacionar IP** (com o motivo), além do limite detectado e da continuação enviada. Aparecem só na hora do evento, somem sozinhos e não roubam o foco; clique para abrir o log.
+- Para desligar esses avisos: botão direito no ícone → desmarque **Mostrar notificações** (a escolha fica salva em `%LOCALAPPDATA%\autowarp\prefs.json`).
 - Duplo clique no ícone alterna ativar/desativar.
 - Para sair de vez: botão direito → **Sair**.
 - Não precisa de Node nem de runtime extra: usa o .NET Framework 4.x que já vem no Windows 10/11. Só o [Cloudflare WARP](https://1.1.1.1/) instalado é obrigatório.
@@ -64,7 +66,7 @@ Fica ligado até `autowarp stop` (ou reinício do PC; rode `autowarp` de novo).
 
 1. Lê `GET /api/session` + `/api/session/{id}/message?order=desc` de cada serviço achado. O erro de limite real do opencode zen é a mensagem `idle` com `outcome: "failed"` ou a `assistant` com `finish: "error"`, ambas com `error.type: "provider.free-limit"` / `FreeUsageLimitError` / "Free usage limit reached".
 2. Também reconhece as travas de espera do SpikerCode ("O provedor atingiu um limite...", "Provedor em espera até...") e, antes de reenviar, apaga o registro do provedor em `%APPDATA%\ai.spikercode.desktop\state\provider-limits.json` (o plugin de limites bloqueia o provedor até o prazo gravado; sem limpar, a continuação seria recusada).
-3. Troca o IP: pega o IP atual pelo `cdn-cgi/trace` da Cloudflare, desconecta e reconecta o WARP (`warp-cli`), confirma que o tráfego está no WARP e que o IP mudou. Se o WARP voltar com o mesmo IP, repete (até 12 reconexões por rodada; se falhar, tenta de novo a cada 15 s, sem desistir até `autowarp stop`). Se o WARP estava desligado (Internet normal), conecta e usa o primeiro IP WARP como novo. Se o cliente estava conectado mas o `trace` mostrava `warp=off` (modo proxy/DoH: o túnel não carrega o tráfego do CLI, então o IP não mudaria), ele roda `warp-cli mode warp` uma vez e reconecta antes de trocar — a partir daí a máquina inteira sai pelo túnel WARP (para desligar isso, `"ensureTunnelMode": false` na config).
+3. Troca o IP: pega o IP atual pelo `cdn-cgi/trace` da Cloudflare, desconecta e reconecta o WARP (`warp-cli`), confirma que o tráfego está no WARP e que o IP mudou. Se o WARP voltar com o mesmo IP, repete (até 12 reconexões por rodada; se falhar, tenta de novo a cada 15 s, sem desistir até `autowarp stop`). Se o WARP estava desligado (Internet normal), conecta e usa o primeiro IP WARP como novo. Se o cliente estava conectado mas o `trace` mostrava `warp=off` (modo proxy/DoH: o túnel não carrega o tráfego do CLI, então o IP não mudaria), ele roda `warp-cli mode warp` uma vez e reconecta antes de trocar — a partir daí a máquina inteira sai pelo túnel WARP (para desligar isso, `"ensureTunnelMode": false` na config). No tray, um aviso pequeno no canto inferior direito mostra **Rotacionando IP...** e depois **IP rotacionado** (ou o erro) — desligável em **Mostrar notificações** no menu do ícone.
 4. Envia `POST /api/session/{id}/prompt` com `{"text": "Continue de onde você parou..."}` na mesma sessão. Antes, confere que o usuário não mandou outra mensagem depois do erro (se mandou, não interfere) e espera a sessão ficar ociosa.
 5. Se a continuação bater no limite de novo, é um erro novo: troca o IP de novo e reenvia, com backoff progressivo por sessão (4 s, 8 s, ... até 60 s). O backoff zera quando a sessão volta a ter um turno concluído.
 
@@ -110,7 +112,7 @@ Cada arquivo é testado com `GET /api/info` (Basic `opencode:<password>`); só e
 }
 ```
 
-`patterns` acrescenta regex ao classificador de limite. `continuation` troca o texto enviado. `serviceFiles`/`limitsFiles` apontam arquivos específicos (e `discovery: "listed"` restringe a descoberta a eles). Estado, log e pid ficam na mesma pasta: `state.json`, `autowarp.log`, `daemon.pid`.
+`patterns` acrescenta regex ao classificador de limite. `continuation` troca o texto enviado. `serviceFiles`/`limitsFiles` apontam arquivos específicos (e `discovery: "listed"` restringe a descoberta a eles). Estado, log e pid ficam na mesma pasta: `state.json`, `autowarp.log`, `daemon.pid`; a preferência de avisos do tray fica em `prefs.json`.
 
 ## Teste
 

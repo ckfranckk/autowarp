@@ -1,6 +1,6 @@
 {
   "name": "autowarp",
-  "version": "1.0.1",
+  "version": "2.0.0",
   "description": "Troca o IP do Cloudflare WARP e reenvia a continuação quando o limite de uso gratuito bate em CLIs da família OpenCode (OpenCode, SpikerCode, Archive Code, forks).",
   "type": "module",
   "bin": {
