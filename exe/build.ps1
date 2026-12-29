@@ -7,7 +7,10 @@ New-Item -ItemType Directory -Force $outDir | Out-Null
 
 $icon = Join-Path $root 'assets\autowarp.ico'
 $manifest = Join-Path $PSScriptRoot 'app.manifest'
-$src = Join-Path $PSScriptRoot 'AutowarpTray.cs'
+$src = @(
+    (Join-Path $PSScriptRoot 'AutowarpTray.cs'),
+    (Join-Path $PSScriptRoot 'LogViewer.cs')
+)
 $out = Join-Path $outDir 'AutoWarp.exe'
 
 if (-not (Test-Path $icon)) {
@@ -31,9 +34,9 @@ if (-not $csc) { throw 'csc.exe nao encontrado (instale o .NET Framework 4.x ou 
 
 $refs = @('System.dll', 'System.Core.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll', 'System.Net.Http.dll', 'System.Web.Extensions.dll') | ForEach-Object { "/r:$_" }
 $cscArgs = @(
-    '/nologo', '/target:winexe', '/platform:anycpu', '/optimize+', '/debug-',
+    '/nologo', '/target:winexe', '/platform:anycpu', '/optimize+', '/debug-', '/codepage:65001',
     "/win32icon:$icon", "/win32manifest:$manifest", "/out:$out"
-) + $refs + @($src)
+) + $refs + $src
 
 Write-Host "compilador: $csc"
 & $csc @cscArgs

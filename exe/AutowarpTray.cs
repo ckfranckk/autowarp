@@ -25,9 +25,9 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("AutoWARP")]
 [assembly: System.Reflection.AssemblyProduct("AutoWARP")]
 [assembly: System.Reflection.AssemblyDescription("Troca o IP do Cloudflare WARP e reenvia a continuação no limite gratuito")]
-[assembly: System.Reflection.AssemblyVersion("2.0.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("2.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("2.0.0")]
+[assembly: System.Reflection.AssemblyVersion("2.1.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.1.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("2.1.0")]
 
 namespace AutoWarp
 {
@@ -256,7 +256,7 @@ namespace AutoWarp
 
     internal sealed class Engine
     {
-        public const string Version = "2.0.0";
+        public const string Version = "2.1.0";
 
         static readonly string[] LimitPatterns = new string[] {
             @"provider\.free-limit",
@@ -1515,6 +1515,7 @@ namespace AutoWarp
         readonly ToolStripMenuItem _miStartup;
         readonly ToolStripMenuItem _miNotify;
         readonly ToastForm _toast;
+        LogForm _logForm;
         readonly Icon _iconOn;
         readonly Icon _iconOff;
         readonly JavaScriptSerializer _js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
@@ -1763,6 +1764,7 @@ namespace AutoWarp
             try { if (_worker != null) _worker.Wait(2500); } catch { }
             try { _engine.SaveState(); } catch { }
             Logger.Write("AutoWARP encerrado");
+            try { if (_logForm != null && !_logForm.IsDisposed) _logForm.Close(); } catch { }
             try { _tray.Visible = false; _tray.Dispose(); } catch { }
             try { _toast.Dispose(); } catch { }
             try { _menu.Dispose(); } catch { }
@@ -1772,17 +1774,30 @@ namespace AutoWarp
 
         void OpenLog()
         {
-            try
+            Ui(delegate
             {
-                if (File.Exists(Paths.LogFile))
+                try
                 {
-                    ProcessStartInfo psi = new ProcessStartInfo("notepad.exe", "\"" + Paths.LogFile + "\"");
-                    psi.UseShellExecute = false;
-                    Process.Start(psi);
+                    if (_logForm != null && !_logForm.IsDisposed)
+                    {
+                        if (_logForm.WindowState == FormWindowState.Minimized) _logForm.WindowState = FormWindowState.Normal;
+                        _logForm.ReloadNow();
+                        _logForm.Activate();
+                        _logForm.BringToFront();
+                        return;
+                    }
+                    LogForm f = new LogForm();
+                    _logForm = f;
+                    f.FormClosed += delegate { _logForm = null; };
+                    f.Show();
+                    f.Activate();
                 }
-                else OpenDir();
-            }
-            catch { }
+                catch (Exception e)
+                {
+                    Logger.Write("aviso: não consegui abrir o visualizador de log: " + e.Message);
+                    OpenDir();
+                }
+            });
         }
 
         void OpenDir()

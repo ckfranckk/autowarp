@@ -16,7 +16,8 @@ Baixe o **AutoWarp.exe** em [Releases](https://github.com/ckfranckk/autowarp/rel
 
 - Ícone ciano = ativo. Cinza = desativado.
 - Botão direito no ícone: **Desativar/Ativar**, **Abrir log**, **Abrir pasta de dados**, **Mostrar notificações**, **Iniciar com o Windows**, **Sair**.
-- Avisos pequenos no canto inferior direito da tela quando há algo a mostrar: **Rotacionando IP...**, **IP rotacionado** (com o novo IP) ou **Falha ao rotacionar IP** (com o motivo), além do limite detectado e da continuação enviada. Aparecem só na hora do evento, somem sozinhos e não roubam o foco; clique para abrir o log.
+- **Abrir log** (ou clique no aviso) abre o visualizador de log embutido, sem abrir o Bloco de Notas: janela escura e leve com filtros **Tudo / Trocas de IP / Erros e avisos / Sistema** (com contagem), busca por texto (ignora acentos e aceita vários termos), cores por tipo de evento (troca de IP em andamento, sucesso, aviso, erro), cópia da linha selecionada (`Ctrl+C`), `F5` para recarregar, **Ao vivo** ligado por padrão e botão **Abrir pasta**. `Esc` limpa a busca ou fecha a janela. Mostra as últimas 4000 linhas do `autowarp.log`.
+- Avisos pequenos no canto inferior direito da tela quando há algo a mostrar: **Rotacionando IP...**, **IP rotacionado** (com o novo IP) ou **Falha ao rotacionar IP** (com o motivo), além do limite detectado e da continuação enviada. Aparecem só na hora do evento, somem sozinhos e não roubam o foco; clique para abrir o visualizador de log.
 - Para desligar esses avisos: botão direito no ícone → desmarque **Mostrar notificações** (a escolha fica salva em `%LOCALAPPDATA%\autowarp\prefs.json`).
 - Duplo clique no ícone alterna ativar/desativar.
 - Para sair de vez: botão direito → **Sair**.
@@ -30,7 +31,7 @@ python tools\make_icon.py
 powershell -ExecutionPolicy Bypass -File exe\build.ps1
 ```
 
-Gera `dist\AutoWarp.exe` (csc do Visual Studio Build Tools ou o `csc.exe` do .NET Framework 4.x; fonte em `exe\AutowarpTray.cs`, só bibliotecas do próprio Windows).
+Gera `dist\AutoWarp.exe` (csc do Visual Studio Build Tools ou o `csc.exe` do .NET Framework 4.x; fontes em `exe\AutowarpTray.cs` e `exe\LogViewer.cs`, só bibliotecas do próprio Windows).
 
 ## Instalação (CLI em Node)
 
