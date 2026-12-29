@@ -1619,6 +1619,10 @@ namespace AutoWarp
             using (Mutex mutex = new Mutex(true, @"Local\AutoWarpTray", out created))
             {
                 if (!created) return;
+                // .NET desta máquina sem SchUseStrongCrypto usa TLS 1.0 por padrão (bloqueado
+                // no Windows); sem isso o trace de egresso falha com "não foi possível
+                // criar um canal seguro para SSL/TLS" e a troca de IP nunca consegue ler o IP.
+                System.Net.ServicePointManager.SecurityProtocol |= System.Net.SecurityProtocolType.Tls12;
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
