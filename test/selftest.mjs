@@ -99,6 +99,31 @@ function spawnDaemon(env) {
   return child;
 }
 
+// Proxy CONNECT de verdade (biblioteca padrão): registra os alvos em connects[].
+async function makeConnectProxy() {
+  const net = await import('node:net');
+  const state = { connects: [] };
+  const server = http.createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end('trace-fake'); });
+  server.on('connect', (req, clientSocket, head) => {
+    state.connects.push(req.url);
+    const i = req.url.lastIndexOf(':');
+    const host = req.url.slice(0, i);
+    const port = Number(req.url.slice(i + 1)) || 443;
+    const upstream = net.connect(port, host, () => {
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head && head.length) upstream.write(head);
+      clientSocket.pipe(upstream);
+      upstream.pipe(clientSocket);
+    });
+    upstream.on('error', () => { try { clientSocket.destroy(); } catch {} });
+    clientSocket.on('error', () => { try { upstream.destroy(); } catch {} });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  state.server = server;
+  state.url = 'http://127.0.0.1:' + server.address().port;
+  return state;
+}
+
 async function stopDaemon(child) {
   if (!child || child.exitCode !== null) return;
   try { child.kill(); } catch {}
@@ -106,8 +131,10 @@ async function stopDaemon(child) {
 }
 
 async function runScenario(name, opts) {
-  const { errorPayload, expectTrigger, ipSequence, initialConnected = true, initialMode = 'warp', repeatLimit = false, expectConnects = 'first', expectFinalIp = '', expectMode = '' } = opts;
+  const { errorPayload, expectTrigger, ipSequence, initialConnected = true, initialMode = 'warp', repeatLimit = false, expectConnects = 'first', expectFinalIp = '', expectMode = '', cfgExtra = {}, custom = null } = opts;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'autowarp-test-'));
+  const proxy = opts.useProxy ? await makeConnectProxy() : null;
+  const extra = typeof cfgExtra === 'function' ? cfgExtra(proxy ? proxy.url : '') : cfgExtra;
   const warpState = path.join(dir, 'warp-state.json');
   fs.writeFileSync(warpState, JSON.stringify({ connected: initialConnected, mode: initialMode, ip: ipSequence[0], connects: 0, ipSequence }));
   const fakeWarp = makeFakeWarp(dir);
@@ -139,6 +166,7 @@ async function runScenario(name, opts) {
     sendRetryWaitMs: 300,
     startGraceMinutes: 15,
     continuation: CONTINUATION,
+    ...extra,
   }));
   const env = { AUTOWARP_STATE_DIR: path.join(dir, 'state'), AUTOWARP_CONFIG: cfgFile };
   const child = spawnDaemon(env);
@@ -157,6 +185,7 @@ async function runScenario(name, opts) {
       const stateFile = path.join(env.AUTOWARP_STATE_DIR, 'state.json');
       const st = await waitFor(() => { try { const s = JSON.parse(fs.readFileSync(stateFile, 'utf8')); return s.stats?.continuations >= expected; } catch { return false; } }, 3000);
       check(name + ': estado gravado', st);
+      if (custom) await custom({ svcFile, env, mock, proxy, child, warpState });
       if (!repeatLimit) {
         await stopDaemon(child);
         const child2 = spawnDaemon(env);
@@ -165,12 +194,14 @@ async function runScenario(name, opts) {
         await stopDaemon(child2);
       }
     } else {
+      if (custom) await custom({ svcFile, env, mock, proxy, child, warpState });
       await sleep(2500);
       const warp = JSON.parse(fs.readFileSync(warpState, 'utf8'));
       check(name + ': erro que não é limite não dispara troca', mock.state.prompts.length === 0 && warp.connects === 0, `prompts=${mock.state.prompts.length} connects=${warp.connects}`);
     }
   } finally {
     await stopDaemon(child);
+    if (proxy) { try { proxy.server.close(); } catch {} }
     mock.server.close();
     await sleep(200);
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
@@ -204,6 +235,71 @@ await runScenario('WARP conectado em modo proxy (sem túnel)', {
 await runScenario('erro de sobrecarga não dispara nada', {
   errorPayload: overload, expectTrigger: false,
   ipSequence: ['10.0.0.1', '10.0.0.2'], expectConnects: 0,
+});
+
+const hasProxyEnv = j => j && j.env && typeof j.env.HTTPS_PROXY === 'string' && j.env.HTTPS_PROXY.startsWith('http://127.0.0.1:');
+const readSvc = f => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return null; } };
+const readState = dir => { try { return JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8')); } catch { return null; } };
+
+// Cenário v3 A: WARP primeiro; após N tentativas sem progresso (limite recorrente ou
+// falha de rotação) troca para o proxy; sem limites por proxyReturnMinutes, volta ao WARP.
+await runScenario('warp-then-proxy: troca após tentativas sem progresso e volta sozinho', {
+  errorPayload: freeLimit, expectTrigger: true, repeatLimit: true, useProxy: true,
+  ipSequence: ['10.0.0.1', '10.0.0.2'], expectConnects: 1, expectFinalIp: '10.0.0.2',
+  cfgExtra: url => ({ strategy: 'warp-then-proxy', proxies: [url], warpAttemptsBeforeProxy: 1, proxyReturnMinutes: 0.02 }),
+  custom: async ({ svcFile, env, mock, proxy, child }) => {
+    const envWritten = await waitFor(() => hasProxyEnv(readSvc(svcFile)), 20000);
+    check('warp-then-proxy: env do proxy gravado no service file', envWritten, 'log:\n' + child.getOutput());
+    const connectHit = await waitFor(() => proxy.connects.some(c => c.includes(':' + mock.port)), 5000);
+    check('warp-then-proxy: CONNECT do egresso visto pelo proxy', connectHit, 'connects=' + JSON.stringify(proxy.connects));
+    const back = await waitFor(() => { const s = readState(env.AUTOWARP_STATE_DIR); return s && s.proxy && s.proxy.mode === 'warp' && s.proxy.url === ''; }, 20000);
+    check('warp-then-proxy: voltou ao WARP após proxyReturnMinutes sem limites', back);
+    const envCleared = await waitFor(() => { const j = readSvc(svcFile); return j && !j.env; }, 10000);
+    check('warp-then-proxy: env do proxy removido ao voltar ao WARP', envCleared);
+  },
+});
+
+// Cenário v3 B: strategy "proxy" — o WARP nunca é tocado; saída direto pelo proxy.
+await runScenario('strategy proxy: usa o proxy desde o primeiro limite', {
+  errorPayload: freeLimit, expectTrigger: true, repeatLimit: true, useProxy: true,
+  ipSequence: ['203.0.113.9', '10.0.0.2'], expectConnects: 0, expectFinalIp: '203.0.113.9',
+  cfgExtra: url => ({ strategy: 'proxy', proxies: [url], warpAttemptsBeforeProxy: 1, proxyReturnMinutes: 60 }),
+  custom: async ({ svcFile, env, mock, proxy, child, warpState }) => {
+    const envWritten = await waitFor(() => hasProxyEnv(readSvc(svcFile)), 20000);
+    check('proxy: env do proxy gravado no service file', envWritten, 'log:\n' + child.getOutput());
+    const connectHit = await waitFor(() => proxy.connects.some(c => c.includes(':' + mock.port)), 5000);
+    check('proxy: CONNECT do egresso visto pelo proxy', connectHit, 'connects=' + JSON.stringify(proxy.connects));
+    const st = readState(env.AUTOWARP_STATE_DIR);
+    check('proxy: estado marca saída via proxy', st && st.proxy && st.proxy.mode === 'proxy' && st.proxy.url === proxy.url, JSON.stringify(st && st.proxy));
+    await sleep(1500);
+    const warp = JSON.parse(fs.readFileSync(warpState, 'utf8'));
+    check('proxy: WARP não foi acionado nenhuma vez', warp.connects === 0, `connects=${warp.connects}`);
+  },
+});
+
+// Cenário v3 C: recarga quente — o painel do tray grava o config e o motor troca de
+// estratégia sem reiniciar (e volta ao limpar o proxy).
+await runScenario('recarga quente: painel troca a estratégia com o motor rodando', {
+  errorPayload: overload, expectTrigger: false, useProxy: true,
+  ipSequence: ['10.0.0.1', '10.0.0.2'], expectConnects: 0,
+  cfgExtra: () => ({ strategy: 'warp', proxies: [], warpAttemptsBeforeProxy: 1, proxyReturnMinutes: 60 }),
+  custom: async ({ svcFile, env, proxy, child, warpState }) => {
+    const cfgFile = env.AUTOWARP_CONFIG;
+    const writeCfg = obj => { const c = JSON.parse(fs.readFileSync(cfgFile, 'utf8')); fs.writeFileSync(cfgFile, JSON.stringify({ ...c, ...obj })); };
+    await sleep(1200); // deixa o daemon capturar o mtime original antes de reescrever
+    writeCfg({ strategy: 'proxy', proxies: [proxy.url] });
+    const on = await waitFor(() => { const s = readState(env.AUTOWARP_STATE_DIR); return s && s.proxy && s.proxy.mode === 'proxy' && s.proxy.url === proxy.url; }, 15000);
+    check('hot-reload: trocou para proxy sem reiniciar', on, 'log:\n' + child.getOutput());
+    const envWritten = await waitFor(() => hasProxyEnv(readSvc(svcFile)), 10000);
+    check('hot-reload: env do proxy gravado no service file', envWritten);
+    writeCfg({ strategy: 'warp', proxies: [] });
+    const off = await waitFor(() => { const s = readState(env.AUTOWARP_STATE_DIR); return s && s.proxy && s.proxy.mode === 'warp' && s.proxy.url === ''; }, 15000);
+    check('hot-reload: voltou ao WARP ao mudar a estratégia', off);
+    const envCleared = await waitFor(() => { const j = readSvc(svcFile); return j && !j.env; }, 10000);
+    check('hot-reload: env do proxy removido ao voltar ao WARP', envCleared);
+    const warp = JSON.parse(fs.readFileSync(warpState, 'utf8'));
+    check('hot-reload: WARP não foi acionado nenhuma vez', warp.connects === 0, `connects=${warp.connects}`);
+  },
 });
 
 const failed = results.filter(r => !r.ok);

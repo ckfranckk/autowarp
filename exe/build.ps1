@@ -9,7 +9,8 @@ $icon = Join-Path $root 'assets\autowarp.ico'
 $manifest = Join-Path $PSScriptRoot 'app.manifest'
 $src = @(
     (Join-Path $PSScriptRoot 'AutowarpTray.cs'),
-    (Join-Path $PSScriptRoot 'LogViewer.cs')
+    (Join-Path $PSScriptRoot 'LogViewer.cs'),
+    (Join-Path $PSScriptRoot 'ConfigForm.cs')
 )
 $out = Join-Path $outDir 'AutoWarp.exe'
 

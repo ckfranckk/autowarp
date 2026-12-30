@@ -11,9 +11,13 @@ using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Cache;
 using System.Net.Http;
+using System.Net.Security;
 using System.Net.Http.Headers;
 using System.Runtime.InteropServices;
+using System.Security.Authentication;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -25,9 +29,9 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("AutoWARP")]
 [assembly: System.Reflection.AssemblyProduct("AutoWARP")]
 [assembly: System.Reflection.AssemblyDescription("Troca o IP do Cloudflare WARP e reenvia a continuação no limite gratuito")]
-[assembly: System.Reflection.AssemblyVersion("2.1.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("2.1.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("2.1.0")]
+[assembly: System.Reflection.AssemblyVersion("3.0.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("3.0.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("3.0.0")]
 
 namespace AutoWarp
 {
@@ -101,6 +105,10 @@ namespace AutoWarp
         public string[] serviceFiles = new string[0];
         public string[] limitsFiles = new string[0];
         public string[] patterns = new string[0];
+        public string strategy = "warp-then-proxy";
+        public string[] proxies = new string[0];
+        public int warpAttemptsBeforeProxy = 5;
+        public int proxyReturnMinutes = 60;
 
         public static AppConfig Load(string file, JavaScriptSerializer js)
         {
@@ -130,8 +138,31 @@ namespace AutoWarp
                         case "servicefiles": cfg.serviceFiles = Arr(kv.Value, cfg.serviceFiles); break;
                         case "limitsfiles": cfg.limitsFiles = Arr(kv.Value, cfg.limitsFiles); break;
                         case "patterns": cfg.patterns = Arr(kv.Value, cfg.patterns); break;
+                        case "strategy": cfg.strategy = S(kv.Value) ?? cfg.strategy; break;
+                        case "proxies": cfg.proxies = Arr(kv.Value, cfg.proxies); break;
+                        case "warpattemptsbeforeproxy": cfg.warpAttemptsBeforeProxy = I(kv.Value, cfg.warpAttemptsBeforeProxy); break;
+                        case "proxyreturnminutes": cfg.proxyReturnMinutes = I(kv.Value, cfg.proxyReturnMinutes); break;
                     }
                 }
+                if (cfg.strategy != "warp" && cfg.strategy != "proxy" && cfg.strategy != "warp-then-proxy")
+                {
+                    Logger.Write("strategy inválida (" + cfg.strategy + "); usando warp-then-proxy");
+                    cfg.strategy = "warp-then-proxy";
+                }
+                List<string> valid = new List<string>();
+                foreach (string p in cfg.proxies)
+                {
+                    string s = (p ?? "").Trim().TrimEnd('/');
+                    if (s.Length == 0) continue;
+                    if (s.ToLowerInvariant().StartsWith("socks")) { Logger.Write("proxy ignorado (socks não é verificado nesta versão; use http/https): " + s); continue; }
+                    Uri u;
+                    if (!Uri.TryCreate(s, UriKind.Absolute, out u) || (u.Scheme != Uri.UriSchemeHttp && u.Scheme != Uri.UriSchemeHttps) || u.Host.Length == 0)
+                    { Logger.Write("proxy ignorado (URL inválida ou protocolo não suportado): " + s); continue; }
+                    valid.Add(s);
+                }
+                cfg.proxies = valid.ToArray();
+                if (cfg.warpAttemptsBeforeProxy < 1) cfg.warpAttemptsBeforeProxy = 5;
+                if (cfg.proxyReturnMinutes < 1) cfg.proxyReturnMinutes = 60;
             }
             catch (Exception e) { Logger.Write("config inválida em " + file + ": " + e.Message); }
             return cfg;
@@ -225,6 +256,7 @@ namespace AutoWarp
         public StateStats stats = new StateStats();
         public long heartbeat;
         public List<StateService> services = new List<StateService>();
+        public ProxyState proxy = new ProxyState();
     }
 
     internal sealed class TraceInfo
@@ -237,6 +269,16 @@ namespace AutoWarp
     {
         public string IP;
         public int Attempts;
+    }
+
+    internal sealed class ProxyState
+    {
+        public string mode = "warp";
+        public string url = "";
+        public int idx;
+        public int failStreak;
+        public long since;
+        public long lastLimitAt;
     }
 
     internal sealed class ApiResp
@@ -256,7 +298,7 @@ namespace AutoWarp
 
     internal sealed class Engine
     {
-        public const string Version = "2.1.0";
+        public const string Version = "3.0.0";
 
         static readonly string[] LimitPatterns = new string[] {
             @"provider\.free-limit",
@@ -269,7 +311,7 @@ namespace AutoWarp
             @"provedor (?:em espera at[e\u00e9]|atingiu um limite)",
         };
 
-        readonly AppConfig _cfg;
+        AppConfig _cfg;
         readonly JavaScriptSerializer _js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
         readonly HttpClient _http;
         readonly List<Regex> _patterns = new List<Regex>();
@@ -290,6 +332,7 @@ namespace AutoWarp
         {
             _cfg = cfg;
             _state = state;
+            if (_state.proxy == null) _state.proxy = new ProxyState();
             HttpClientHandler handler = new HttpClientHandler();
             handler.UseProxy = false;
             _http = new HttpClient(handler);
@@ -341,6 +384,38 @@ namespace AutoWarp
             try { return Convert.ToInt64(o, CultureInfo.InvariantCulture); } catch { return 0; }
         }
         static int ToInt(object o) { return (int)ToLong(o); }
+
+        public void ReloadConfig()
+        {
+            AppConfig fresh = AppConfig.Load(Paths.ConfigFile, _js);
+            _cfg.discovery = fresh.discovery;
+            _cfg.pollMs = fresh.pollMs;
+            _cfg.discoveryTtlMs = fresh.discoveryTtlMs;
+            _cfg.recentMinutes = fresh.recentMinutes;
+            _cfg.startGraceMinutes = fresh.startGraceMinutes;
+            _cfg.continuation = fresh.continuation;
+            _cfg.ipProbeUrl = fresh.ipProbeUrl;
+            _cfg.warpCli = fresh.warpCli;
+            _cfg.warpArgs = fresh.warpArgs;
+            _cfg.maxRotateAttempts = fresh.maxRotateAttempts;
+            _cfg.rotateFailWaitMs = fresh.rotateFailWaitMs;
+            _cfg.rotateCooldownMs = fresh.rotateCooldownMs;
+            _cfg.ensureTunnelMode = fresh.ensureTunnelMode;
+            _cfg.serviceFiles = fresh.serviceFiles;
+            _cfg.limitsFiles = fresh.limitsFiles;
+            _cfg.patterns = fresh.patterns;
+            _cfg.strategy = fresh.strategy;
+            _cfg.proxies = fresh.proxies;
+            _cfg.warpAttemptsBeforeProxy = fresh.warpAttemptsBeforeProxy;
+            _cfg.proxyReturnMinutes = fresh.proxyReturnMinutes;
+            _patterns.Clear();
+            foreach (string p in LimitPatterns) _patterns.Add(new Regex(p, RegexOptions.IgnoreCase));
+            foreach (string p in _cfg.patterns)
+            {
+                try { _patterns.Add(new Regex(p, RegexOptions.IgnoreCase)); }
+                catch (Exception e) { Logger.Write("padrão inválido ignorado (" + p + "): " + e.Message); }
+            }
+        }
 
         public void SaveState()
         {
@@ -854,9 +929,290 @@ namespace AutoWarp
             return "";
         }
 
-        static string QuoteArg(string s)
+        // ---------- proxy de saída (v3) ----------
+        static readonly string[] ProxyEnvKeys = new string[] { "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy" };
+
+        ProxyState Px()
         {
-            if (s == null) return "\"\"";
+            if (_state.proxy == null) _state.proxy = new ProxyState();
+            return _state.proxy;
+        }
+
+        bool ShouldSwitchToProxy()
+        {
+            if (_cfg.strategy == "warp") return false;
+            if (_cfg.proxies.Length == 0) return false;
+            ProxyState p = Px();
+            return p.mode != "proxy" && p.failStreak >= _cfg.warpAttemptsBeforeProxy;
+        }
+
+        // Túnel CONNECT com TcpClient/SslStream; devolve o IP de saída pelo ipProbeUrl.
+        async Task<TraceInfo> ProbeProxyEgress(string proxyUrl, int timeoutMs, CancellationToken t)
+        {
+            Uri pu = new Uri(proxyUrl);
+            Uri tu = new Uri(_cfg.ipProbeUrl);
+            int targetPort = tu.Port > 0 ? tu.Port : (tu.Scheme == Uri.UriSchemeHttps ? 443 : 80);
+            bool targetTls = tu.Scheme == Uri.UriSchemeHttps;
+            int proxyPort = pu.Port > 0 ? pu.Port : (pu.Scheme == Uri.UriSchemeHttps ? 443 : 80);
+            bool proxyTls = pu.Scheme == Uri.UriSchemeHttps;
+
+            System.Net.Sockets.TcpClient client = new System.Net.Sockets.TcpClient();
+            Stream stream = null;
+            try
+            {
+                using (CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(t))
+                {
+                    cts.CancelAfter(timeoutMs);
+                    await client.ConnectAsync(pu.Host, proxyPort).ConfigureAwait(false);
+                    stream = client.GetStream();
+                    if (proxyTls)
+                    {
+                        SslStream tlsStream = new SslStream(stream, false, delegate { return true; });
+                        await tlsStream.AuthenticateAsClientAsync(pu.Host).ConfigureAwait(false);
+                        stream = tlsStream;
+                    }
+                    byte[] head = Encoding.ASCII.GetBytes(
+                        "CONNECT " + tu.Host + ":" + targetPort + " HTTP/1.1\r\n" +
+                        "Host: " + tu.Host + ":" + targetPort + "\r\n" +
+                        (!string.IsNullOrEmpty(pu.UserInfo) ? "Proxy-Authorization: Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes(Uri.UnescapeDataString(pu.UserInfo))) + "\r\n" : "") +
+                        "\r\n");
+                    await stream.WriteAsync(head, 0, head.Length, cts.Token).ConfigureAwait(false);
+                    string response = "";
+                    byte[] buf = new byte[4096];
+                    while (response.IndexOf("\r\n\r\n", StringComparison.Ordinal) < 0)
+                    {
+                        int n = await stream.ReadAsync(buf, 0, buf.Length, cts.Token).ConfigureAwait(false);
+                        if (n <= 0) break;
+                        response += Encoding.ASCII.GetString(buf, 0, n);
+                        if (response.Length > 32768) break;
+                    }
+                    Match m = Regex.Match(response, @"^HTTP/\d\.\d (\d{3})");
+                    int status = m.Success ? int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) : 0;
+                    if (status != 200) throw new Exception("proxy recusou o CONNECT (HTTP " + status + ")");
+
+                    Stream tunnel = stream;
+                    if (targetTls)
+                    {
+                        SslStream tlsStream2 = new SslStream(tunnel, false, delegate { return true; });
+                        await tlsStream2.AuthenticateAsClientAsync(tu.Host).ConfigureAwait(false);
+                        stream = tlsStream2;
+                    }
+                    string req = "GET " + tu.PathAndQuery + " HTTP/1.1\r\nHost: " + tu.Host + "\r\ncache-control: no-cache\r\nConnection: close\r\n\r\n";
+                    byte[] reqBytes = Encoding.ASCII.GetBytes(req);
+                    await stream.WriteAsync(reqBytes, 0, reqBytes.Length, cts.Token).ConfigureAwait(false);
+                    StringBuilder body = new StringBuilder();
+                    long deadline = Now() + timeoutMs;
+                    byte[] rb = new byte[8192];
+                    while (Now() < deadline)
+                    {
+                        int n;
+                        try { n = await stream.ReadAsync(rb, 0, rb.Length, cts.Token).ConfigureAwait(false); }
+                        catch { break; }
+                        if (n <= 0) break;
+                        body.Append(Encoding.UTF8.GetString(rb, 0, n));
+                        if (body.Length > 262144) break;
+                    }
+                    string text = body.ToString();
+                    string ip = null;
+                    string warp = "";
+                    foreach (string rawLine in text.Split('\n'))
+                    {
+                        string line = rawLine.TrimEnd('\r');
+                        int i = line.IndexOf('=');
+                        if (i <= 0) continue;
+                        string k = line.Substring(0, i);
+                        string v = line.Substring(i + 1);
+                        if (k == "ip") ip = v;
+                        else if (k == "warp") warp = v;
+                    }
+                    if (string.IsNullOrEmpty(ip)) throw new Exception("resposta da verificação de IP via proxy sem campo ip");
+                    string w = warp.ToLowerInvariant();
+                    return new TraceInfo { IP = ip, Warp = w == "on" || w == "plus" };
+                }
+            }
+            finally
+            {
+                try { if (stream != null) stream.Dispose(); } catch { }
+                try { client.Close(); } catch { }
+            }
+        }
+
+        static Dictionary<string, object> ProxyEnvPatch(string proxyUrl)
+        {
+            Dictionary<string, object> d = new Dictionary<string, object>();
+            d["HTTP_PROXY"] = proxyUrl;
+            d["HTTPS_PROXY"] = proxyUrl;
+            d["http_proxy"] = proxyUrl;
+            d["https_proxy"] = proxyUrl;
+            d["NO_PROXY"] = "127.0.0.1,localhost,::1";
+            d["no_proxy"] = "127.0.0.1,localhost,::1";
+            return d;
+        }
+
+        // Grava/remove o campo env no service*.json (o de config é o que vale; o de state
+        // é reescrito pelo próprio servidor a cada boot). Retorna true se mudou.
+        bool WriteServiceEnv(string file, Dictionary<string, object> patch)
+        {
+            try
+            {
+                Dictionary<string, object> j = _js.DeserializeObject(File.ReadAllText(file, Encoding.UTF8)) as Dictionary<string, object>;
+                if (j == null) return false;
+                Dictionary<string, object> env = AsDict(Get(j, "env"));
+                Dictionary<string, object> copy = new Dictionary<string, object>(StringComparer.Ordinal);
+                if (env != null) foreach (KeyValuePair<string, object> kv in env) copy[kv.Key] = kv.Value;
+                string before = _js.Serialize(copy);
+                if (patch != null) foreach (KeyValuePair<string, object> kv in patch) copy[kv.Key] = kv.Value;
+                else foreach (string k in ProxyEnvKeys) copy.Remove(k);
+                if (_js.Serialize(copy) == before) return false;
+                if (copy.Count == 0) j.Remove("env"); else j["env"] = copy;
+                string tmp = file + "." + Process.GetCurrentProcess().Id + ".autowarp.tmp";
+                File.WriteAllText(tmp, _js.Serialize(j), Paths.Utf8NoBom);
+                try { File.Replace(tmp, file, null, true); }
+                catch (Exception) { File.Copy(tmp, file, true); try { File.Delete(tmp); } catch { } }
+                return true;
+            }
+            catch (Exception e)
+            {
+                Logger.Write("aviso: não consegui gravar env em " + file + ": " + e.Message);
+                return false;
+            }
+        }
+
+        struct AppCli
+        {
+            public string Name;
+            public string Cli;
+        }
+
+        List<AppCli> FindServiceClis()
+        {
+            List<AppCli> outList = new List<AppCli>();
+            string root = Path.Combine(Paths.LocalAppData, "Programs");
+            string[] dirs;
+            try { dirs = Directory.GetDirectories(root); } catch { return outList; }
+            foreach (string dir in dirs)
+            {
+                string cli = Path.Combine(dir, "electron", "resources", "opencode-cli.exe");
+                if (File.Exists(cli)) outList.Add(new AppCli { Name = Path.GetFileName(dir), Cli = cli });
+            }
+            return outList;
+        }
+
+        string PickCliForServiceFile(string file, List<AppCli> clis)
+        {
+            if (clis.Count == 0) return null;
+            string baseName = Path.GetFileName(file);
+            Match m = Regex.Match(baseName, @"^service[-_]?(.*)\.json$", RegexOptions.IgnoreCase);
+            string suffix = m.Success && m.Groups[1].Value.Length > 0 ? m.Groups[1].Value.ToLowerInvariant() : "";
+            if (suffix.Length > 0)
+            {
+                foreach (AppCli c in clis)
+                    if (c.Name.ToLowerInvariant().Contains(suffix)) return c.Cli;
+            }
+            return clis.Count == 1 ? clis[0].Cli : null;
+        }
+
+        async Task<bool> CliRun(string cli, string args, int timeoutMs, CancellationToken t)
+        {
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = cli;
+                psi.Arguments = args;
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                using (Process proc = new Process())
+                {
+                    proc.StartInfo = psi;
+                    proc.Start();
+                    long deadline = Now() + timeoutMs;
+                    while (!proc.WaitForExit(200))
+                    {
+                        if (t.IsCancellationRequested) { try { proc.Kill(); } catch { } return false; }
+                        if (Now() > deadline) { try { proc.Kill(); } catch { } return false; }
+                    }
+                    return proc.ExitCode == 0;
+                }
+            }
+            catch { return false; }
+        }
+
+        // Escreve o env em todos os service*.json conhecidos e reinicia cada app uma vez.
+        async Task<int> ApplyProxyEnv(Dictionary<string, object> patch, string logPrefix, CancellationToken t)
+        {
+            List<AppCli> clis = FindServiceClis();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> restarted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int files = 0;
+            foreach (string file in ListServiceCandidates())
+            {
+                Cand c = CandidateFromFile(file);
+                if (c == null || seen.Contains(c.Origin)) continue;
+                seen.Add(c.Origin);
+                if (WriteServiceEnv(file, patch))
+                {
+                    files++;
+                    Logger.Write(logPrefix + ": env de proxy gravado em " + file);
+                }
+                string cli = PickCliForServiceFile(file, clis);
+                if (cli != null && !restarted.Contains(cli))
+                {
+                    restarted.Add(cli);
+                    string appName = "?";
+                    foreach (AppCli ac in clis) if (ac.Cli == cli) { appName = ac.Name; break; }
+                    bool ok = await CliRun(cli, "service restart", 40000, t).ConfigureAwait(false);
+                    Logger.Write(logPrefix + ": serviço reiniciado via " + appName + (ok ? "" : " (com erro no comando)"));
+                }
+            }
+            if (files == 0) Logger.Write(logPrefix + ": nenhum service*.json encontrado para gravar o env");
+            return files;
+        }
+
+        async Task<bool> SwitchToProxy(string tag, CancellationToken t)
+        {
+            ProxyState p = Px();
+            p.failStreak = 0;
+            if (_cfg.proxies.Length == 0) { Logger.Write("sem proxies configurados; continuando no WARP"); return false; }
+            string url = _cfg.proxies[p.idx % _cfg.proxies.Length];
+            p.idx = (p.idx + 1) % Math.Max(1, _cfg.proxies.Length);
+            TraceInfo egress;
+            try { egress = await ProbeProxyEgress(url, 10000, t).ConfigureAwait(false); }
+            catch (OperationCanceledException) { if (t.IsCancellationRequested) throw new OperationCanceledException(t); throw; }
+            catch (Exception e)
+            {
+                Logger.Write(tag + ": proxy " + url + " sem resposta na verificação (" + e.Message + "); continuando no WARP");
+                return false;
+            }
+            await ApplyProxyEnv(ProxyEnvPatch(url), "proxy", t).ConfigureAwait(false);
+            p.mode = "proxy"; p.url = url; p.since = Now(); p.lastLimitAt = Now();
+            Logger.Write(tag + ": SAÍDA AGORA VIA PROXY " + url + " (IP de saída " + egress.IP + ")");
+            return true;
+        }
+
+        async Task SwitchToWarp(string tag, CancellationToken t)
+        {
+            ProxyState p = Px();
+            if (p.mode != "proxy" && p.url.Length == 0) { p.mode = "warp"; return; }
+            await ApplyProxyEnv(null, "warp", t).ConfigureAwait(false);
+            Logger.Write(tag + ": env de proxy removido; de volta ao WARP");
+            p.mode = "warp"; p.url = ""; p.since = 0; p.failStreak = 0;
+        }
+
+        async Task ProxyHousekeeping(CancellationToken t)
+        {
+            ProxyState p = _state.proxy;
+            if (p == null || p.mode != "proxy") return;
+            if (_cfg.strategy == "proxy") return;
+            long idleMs = Now() - (p.lastLimitAt != 0 ? p.lastLimitAt : p.since);
+            if (idleMs > _cfg.proxyReturnMinutes * 60000L)
+            {
+                Logger.Write("nenhum limite há " + (idleMs / 60000) + "min; voltando ao WARP");
+                await SwitchToWarp("proxy", t).ConfigureAwait(false);
+            }
+        }
+
+        static string QuoteArg(string s)
+        {            if (s == null) return "\"\"";
             if (s.Length > 0 && s.IndexOfAny(new char[] { ' ', '\t', '\n', '\v', '"' }) < 0) return s;
             StringBuilder sb = new StringBuilder("\"");
             int bs = 0;
@@ -1136,50 +1492,94 @@ namespace AutoWarp
                     long wait = Math.Min(60000L, 2000L * (long)Math.Pow(2, Math.Min(streak, 5)));
                     Logger.Write(tag + ": limite voltou (" + streak + " continuação(ões) anteriores); aguardando " + (wait / 1000) + "s");
                     await SleepInt(wait, t).ConfigureAwait(false);
+                    // limite recorrente após continuação = tentativa sem progresso
+                    ProxyState p = Px();
+                    p.failStreak++;
+                    p.lastLimitAt = Now();
+                    if (ShouldSwitchToProxy()) await SwitchToProxy(tag, t).ConfigureAwait(false);
                 }
                 if (t.IsCancellationRequested) return;
+                Px().lastLimitAt = Now();
 
                 string ip = "";
-                if (_lastRotationAt != 0 && Now() - _lastRotationAt < _cfg.rotateCooldownMs)
+                ProxyState px = Px();
+                if (px.mode == "proxy" && px.url.Length > 0)
                 {
-                    ip = _lastRotationIp;
-                    Logger.Write(tag + ": usando o IP novo recém-trocado (" + ip + ")");
-                }
-                else
-                {
-                    bool rotationNotified = false;
-                    bool failureNotified = false;
-                    for (;;)
+                    try
                     {
-                        if (t.IsCancellationRequested) return;
-                        if (!rotationNotified)
+                        TraceInfo e = await ProbeProxyEgress(px.url, 10000, t).ConfigureAwait(false);
+                        ip = e.IP;
+                        Logger.Write(tag + ": usando egresso do proxy " + px.url + " (IP " + ip + ")");
+                    }
+                    catch (OperationCanceledException) { if (t.IsCancellationRequested) return; throw; }
+                    catch (Exception e)
+                    {
+                        Logger.Write(tag + ": proxy ativo ficou sem resposta (" + e.Message + "); tentando voltar ao WARP");
+                        await SwitchToWarp(tag, t).ConfigureAwait(false);
+                    }
+                }
+                if (ip.Length == 0)
+                {
+                    if (_cfg.strategy == "proxy" && _cfg.proxies.Length > 0 && px.mode != "proxy")
+                    {
+                        await SwitchToProxy(tag, t).ConfigureAwait(false);
+                        if (px.mode == "proxy" && px.url.Length > 0)
                         {
-                            rotationNotified = true;
-                            RaiseNotify("Rotacionando IP...", ShortTitle(ev.Title, ev.SessionId), "working");
+                            try { ip = (await ProbeProxyEgress(px.url, 10000, t).ConfigureAwait(false)).IP; } catch (Exception) { ip = ""; }
+                            if (ip.Length > 0) Logger.Write(tag + ": usando egresso do proxy " + px.url + " (IP " + ip + ")");
                         }
-                        try
+                    }
+                    if (ip.Length == 0)
+                    {
+                    if (_lastRotationAt != 0 && Now() - _lastRotationAt < _cfg.rotateCooldownMs)
+                    {
+                        ip = _lastRotationIp;
+                        Logger.Write(tag + ": usando o IP novo recém-trocado (" + ip + ")");
+                    }
+                    else
+                    {
+                        bool rotationNotified = false;
+                        bool failureNotified = false;
+                        for (;;)
                         {
-                            RotateResult r = await RotateWarp(t).ConfigureAwait(false);
-                            ip = r.IP;
-                            _lastRotationAt = Now();
-                            _lastRotationIp = ip;
-                            _state.stats.rotations++;
-                            Logger.Write(tag + ": WARP reconectado com IP novo " + ip + " (" + r.Attempts + " reconexão(ões) até mudar)");
-                            RaiseNotify("IP rotacionado", "Novo IP: " + ip, "ok");
-                            break;
-                        }
-                        catch (OperationCanceledException) { if (t.IsCancellationRequested) return; throw; }
-                        catch (Exception e)
-                        {
-                            _state.stats.failures++;
-                            Logger.Write(tag + ": troca de IP falhou: " + e.Message + "; tento de novo em " + (_cfg.rotateFailWaitMs / 1000) + "s");
-                            if (!failureNotified)
+                            if (t.IsCancellationRequested) return;
+                            if (!rotationNotified)
                             {
-                                failureNotified = true;
-                                RaiseNotify("Falha ao rotacionar IP", Truncate(e.Message, 90), "err");
+                                rotationNotified = true;
+                                RaiseNotify("Rotacionando IP...", ShortTitle(ev.Title, ev.SessionId), "working");
                             }
-                            await SleepInt(_cfg.rotateFailWaitMs, t).ConfigureAwait(false);
+                            try
+                            {
+                                RotateResult r = await RotateWarp(t).ConfigureAwait(false);
+                                ip = r.IP;
+                                _lastRotationAt = Now();
+                                _lastRotationIp = ip;
+                                _state.stats.rotations++;
+                                Px().failStreak = 0;
+                                Logger.Write(tag + ": WARP reconectado com IP novo " + ip + " (" + r.Attempts + " reconexão(ões) até mudar)");
+                                RaiseNotify("IP rotacionado", "Novo IP: " + ip, "ok");
+                                break;
+                            }
+                            catch (OperationCanceledException) { if (t.IsCancellationRequested) return; throw; }
+                            catch (Exception e)
+                            {
+                                _state.stats.failures++;
+                                ProxyState p = Px();
+                                p.failStreak++;
+                                Logger.Write(tag + ": troca de IP falhou (" + p.failStreak + " sem progresso): " + e.Message + "; tento de novo em " + (_cfg.rotateFailWaitMs / 1000) + "s");
+                                if (ShouldSwitchToProxy())
+                                {
+                                    if (await SwitchToProxy(tag, t).ConfigureAwait(false)) continue;
+                                }
+                                if (!failureNotified)
+                                {
+                                    failureNotified = true;
+                                    RaiseNotify("Falha ao rotacionar IP", Truncate(e.Message, 90), "err");
+                                }
+                                await SleepInt(_cfg.rotateFailWaitMs, t).ConfigureAwait(false);
+                            }
                         }
+                    }
                     }
                 }
                 if (t.IsCancellationRequested) return;
@@ -1249,11 +1649,39 @@ namespace AutoWarp
         {
             _startedAt = Now();
             long lastDiscover = 0;
+            long cfgMtime = 0;
+            try { cfgMtime = (long)(File.GetLastWriteTimeUtc(Paths.ConfigFile) - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds; } catch { }
             Logger.Write("AutoWARP " + Version + " iniciado (pid " + Process.GetCurrentProcess().Id + ")");
+            if (_state.proxy != null && _state.proxy.mode == "proxy" && _state.proxy.url.Length > 0)
+                Logger.Write("proxy ativo do ciclo anterior: " + _state.proxy.url);
             try
             {
                 while (!t.IsCancellationRequested)
                 {
+                    // recarga quente da config (o painel do tray grava o config.json)
+                    long mt = 0;
+                    try { mt = (long)(File.GetLastWriteTimeUtc(Paths.ConfigFile) - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds; } catch { }
+                    if (mt != 0 && cfgMtime != 0 && mt != cfgMtime)
+                    {
+                        cfgMtime = mt;
+                        string prevStrategy = _cfg.strategy;
+                        ReloadConfig();
+                        Logger.Write("config recarregada (strategy=" + _cfg.strategy + ", proxies=" + _cfg.proxies.Length + ", tentativas=" + _cfg.warpAttemptsBeforeProxy + ", retorno=" + _cfg.proxyReturnMinutes + "min)");
+                        ProxyState p = Px();
+                        if (p.mode == "proxy" && (_cfg.strategy == "warp" || (_cfg.strategy == "warp-then-proxy" && _cfg.proxies.Length == 0)))
+                        {
+                            Logger.Write("strategy nova não usa mais proxy; voltando ao WARP");
+                            await SwitchToWarp("proxy", t).ConfigureAwait(false);
+                        }
+                        else if (prevStrategy != "proxy" && _cfg.strategy == "proxy" && _cfg.proxies.Length > 0 && p.mode != "proxy")
+                        {
+                            await SwitchToProxy("proxy", t).ConfigureAwait(false);
+                        }
+                    }
+
+                    try { await ProxyHousekeeping(t).ConfigureAwait(false); }
+                    catch (Exception e) { if (t.IsCancellationRequested) throw new OperationCanceledException(t); Logger.Write("aviso: housekeeping do proxy falhou: " + e.Message); }
+
                     long now = Now();
                     if (now - lastDiscover > _cfg.discoveryTtlMs)
                     {
@@ -1558,6 +1986,8 @@ namespace AutoWarp
             _miToggle.Click += delegate { SetEnabled(!_enabled); };
             ToolStripMenuItem miLog = new ToolStripMenuItem("Abrir log");
             miLog.Click += delegate { OpenLog(); };
+            ToolStripMenuItem miCfg = new ToolStripMenuItem("Configurações…");
+            miCfg.Click += delegate { OpenConfig(); };
             ToolStripMenuItem miDir = new ToolStripMenuItem("Abrir pasta de dados");
             miDir.Click += delegate { OpenDir(); };
             _miNotify = new ToolStripMenuItem("Mostrar notificações");
@@ -1569,6 +1999,7 @@ namespace AutoWarp
             _menu.Items.Add(_miStatus);
             _menu.Items.Add(new ToolStripSeparator());
             _menu.Items.Add(_miToggle);
+            _menu.Items.Add(miCfg);
             _menu.Items.Add(miLog);
             _menu.Items.Add(miDir);
             _menu.Items.Add(new ToolStripSeparator());
@@ -1622,6 +2053,7 @@ namespace AutoWarp
                         if (s.lastEvents == null) s.lastEvents = new List<StateEvent>();
                         if (s.stats == null) s.stats = new StateStats();
                         if (s.services == null) s.services = new List<StateService>();
+                        if (s.proxy == null) s.proxy = new ProxyState();
                         return s;
                     }
                 }
@@ -1770,6 +2202,30 @@ namespace AutoWarp
             try { _menu.Dispose(); } catch { }
             try { _anchor.Dispose(); } catch { }
             ExitThread();
+        }
+
+        void OpenConfig()
+        {
+            Ui(delegate
+            {
+                try
+                {
+                    using (ConfigForm f = new ConfigForm(_cfgCurrent()))
+                    {
+                        f.ShowDialog();
+                    }
+                }
+                catch (Exception e)
+                {
+                    Logger.Write("aviso: não consegui abrir as configurações: " + e.Message);
+                }
+            });
+        }
+
+        AppConfig _cfgCurrent()
+        {
+            try { return AppConfig.Load(Paths.ConfigFile, _js); }
+            catch { return new AppConfig(); }
         }
 
         void OpenLog()

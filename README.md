@@ -15,7 +15,8 @@ Só usa a biblioteca padrão do Node. Nada é enviado para fora da máquina tira
 Baixe o **AutoWarp.exe** em [Releases](https://github.com/ckfranckk/autowarp/releases/latest) e abra com dois cliques. Não aparece janela: o ícone entra na bandeja do sistema (perto do relógio, junto dos apps em segundo plano) e o vigia já começa **ativo**.
 
 - Ícone ciano = ativo. Cinza = desativado.
-- Botão direito no ícone: **Desativar/Ativar**, **Abrir log**, **Abrir pasta de dados**, **Mostrar notificações**, **Iniciar com o Windows**, **Sair**.
+- Botão direito no ícone: **Desativar/Ativar**, **Configurações…**, **Abrir log**, **Abrir pasta de dados**, **Mostrar notificações**, **Iniciar com o Windows**, **Sair**.
+- **Configurações…** abre o painel de configuração: **estratégia** de saída (Só WARP / WARP primeiro, proxy depois de N tentativas sem progresso / Só proxy), a lista de **proxies** (um por linha, `http://` ou `https://`, com `usuario:senha@` se precisar), **tentativas no WARP antes de passar ao proxy** e **minutos sem limite para voltar ao WARP**. Ao salvar, o motor recarrega a config sozinho em poucos segundos, sem reiniciar nada.
 - **Abrir log** (ou clique no aviso) abre o visualizador de log embutido, sem abrir o Bloco de Notas: janela escura e leve com filtros **Tudo / Trocas de IP / Erros e avisos / Sistema** (com contagem), busca por texto (ignora acentos e aceita vários termos), cores por tipo de evento (troca de IP em andamento, sucesso, aviso, erro), cópia da linha selecionada (`Ctrl+C`), `F5` para recarregar, **Ao vivo** ligado por padrão e botão **Abrir pasta**. `Esc` limpa a busca ou fecha a janela. Mostra as últimas 4000 linhas do `autowarp.log`.
 - Avisos pequenos no canto inferior direito da tela quando há algo a mostrar: **Rotacionando IP...**, **IP rotacionado** (com o novo IP) ou **Falha ao rotacionar IP** (com o motivo), além do limite detectado e da continuação enviada. Aparecem só na hora do evento, somem sozinhos e não roubam o foco; clique para abrir o visualizador de log.
 - Para desligar esses avisos: botão direito no ícone → desmarque **Mostrar notificações** (a escolha fica salva em `%LOCALAPPDATA%\autowarp\prefs.json`).
@@ -31,7 +32,7 @@ python tools\make_icon.py
 powershell -ExecutionPolicy Bypass -File exe\build.ps1
 ```
 
-Gera `dist\AutoWarp.exe` (csc do Visual Studio Build Tools ou o `csc.exe` do .NET Framework 4.x; fontes em `exe\AutowarpTray.cs` e `exe\LogViewer.cs`, só bibliotecas do próprio Windows).
+Gera `dist\AutoWarp.exe` (csc do Visual Studio Build Tools ou o `csc.exe` do .NET Framework 4.x; fontes em `exe\AutowarpTray.cs`, `exe\LogViewer.cs` e `exe\ConfigForm.cs`, só bibliotecas do próprio Windows).
 
 ## Instalação (CLI em Node)
 
@@ -109,20 +110,34 @@ Cada arquivo é testado com `GET /api/info` (Basic `opencode:<password>`); só e
   "ensureTunnelMode": true,
   "serviceFiles": [],
   "limitsFiles": [],
-  "patterns": []
+  "patterns": [],
+  "strategy": "warp-then-proxy",
+  "proxies": [],
+  "warpAttemptsBeforeProxy": 5,
+  "proxyReturnMinutes": 60
 }
 ```
 
 `patterns` acrescenta regex ao classificador de limite. `continuation` troca o texto enviado. `serviceFiles`/`limitsFiles` apontam arquivos específicos (e `discovery: "listed"` restringe a descoberta a eles). Estado, log e pid ficam na mesma pasta: `state.json`, `autowarp.log`, `daemon.pid`; a preferência de avisos do tray fica em `prefs.json`.
 
+### Estratégia de saída (v3)
+
+A cota gratuita de alguns provedores é cobrada por **IP de saída** — e os IPs do WARP são divididos com outros usuários, então rodar a rotação nem sempre encontra um IP "virgem". Para esses casos existe a saída por **proxy próprio**:
+
+- `"strategy": "warp-then-proxy"` (padrão) — usa o WARP como sempre; se acumular `warpAttemptsBeforeProxy` tentativas **sem progresso** (troca de IP que falhou ou limite que voltou logo após a continuação), passa a sair pelo primeiro proxy de `proxies` (round-robin quando há mais de um) e, depois de `proxyReturnMinutes` minutos sem nenhum limite, remove o proxy e volta ao WARP.
+- `"strategy": "proxy"` — sai pelo proxy desde o primeiro limite e não volta sozinho ao WARP (só mudando a config ou pelo painel).
+- `"strategy": "warp"` — comportamento antigo, só WARP.
+
+O egresso do proxy é conferido com um túnel CONNECT até o `ipProbeUrl` antes de ativar; proxies `socks5` são recusados com aviso (use um proxy `http://`/`https://`). Para aplicar, o AutoWARP grava `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` no campo `env` de cada `service*.json` da família OpenCode e reinicia o serviço pelo `opencode-cli.exe service restart` — o mesmo mecanismo que o próprio SpikerCode usa. O painel **Configurações…** do tray edita essas chaves; a config é recarregada quente, sem reiniciar o motor.
+
 ## Teste
 
 ```bash
-node test/selftest.mjs      # daemon CLI (Node) — 29 verificações
-node test/exe-selftest.mjs  # AutoWarp.exe (precisa de dist/AutoWarp.exe) — 18 verificações
+node test/selftest.mjs      # daemon CLI (Node) — 55 verificações
+node test/exe-selftest.mjs  # AutoWarp.exe (precisa de dist/AutoWarp.exe) — 30 verificações
 ```
 
-Os dois sobem um serviço OpenCode falso e um `warp-cli` falso (IPs roteirizados): continuação só depois do IP novo, insistência até o IP mudar, trava de limite removida, estado gravado, reinício sem duplicar, WARP desligado sendo ligado, WARP em modo proxy sendo posto em modo túnel, limite repetido exigindo nova troca e erro de sobrecarga ignorado.
+Os dois sobem um serviço OpenCode falso, um `warp-cli` falso (IPs roteirizados) e um **proxy HTTP real** (túnel CONNECT): continuação só depois do IP novo, insistência até o IP mudar, trava de limite removida, estado gravado, reinício sem duplicar, WARP desligado sendo ligado, WARP em modo proxy sendo posto em modo túnel, limite repetido exigindo nova troca, erro de sobrecarga ignorado, troca para o proxy após tentativas sem progresso (com volta automática ao WARP), estratégia só-proxy sem tocar o WARP, recarga quente da config e o painel **Configurações…** salvando o `config.json` (via reflexão, no exe).
 
 ## Licença
 
