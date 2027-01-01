@@ -1,6 +1,8 @@
 // Painel de configuração do AutoWARP — janela WinForms leve (sem dependências externas).
-// Abre pelo menu "Configurações…"; grava strategy/proxies/tentativas/retorno no config.json
+// Abre pelo menu "Configurações…"; grava strategy/proxies/cascata no config.json
 // (mesma pasta do log). O motor recarrega a config sozinho (hot-reload por mtime).
+// v4.1: linguagem simples, cartões por assunto, só o essencial na tela e um botão
+// "Mostrar ajustes avançados" para o resto (progressive disclosure) + Restaurar padrão.
 // Código em subconjunto C# 5 para compilar também com o csc.exe do Windows.
 using System;
 using System.Collections.Generic;
@@ -19,8 +21,20 @@ namespace AutoWarp
         static readonly Color Surface = Color.FromArgb(30, 31, 36);
         static readonly Color Border = Color.FromArgb(58, 60, 67);
         static readonly Color Fg = Color.FromArgb(233, 234, 238);
-        static readonly Color FgDim = Color.FromArgb(160, 163, 171);
+        static readonly Color FgDim = Color.FromArgb(150, 154, 162);
         static readonly Color Accent = Color.FromArgb(56, 189, 248);
+        static readonly Color Warn = Color.FromArgb(248, 113, 113);
+
+        const int W = 600;                     // largura do formulário
+        const int Pad = 16;                    // margem externa
+        const int CardW = W - Pad * 2;         // largura dos cartões (568)
+        const int Card1Y = 104;
+        const int Card1H = 100;
+        const int Card2Y = Card1Y + Card1H + 8;   // 212
+        const int Card2H = 208;
+        const int ToggleY = Card2Y + Card2H + 10; // 430
+        const int AdvY = ToggleY + 30;            // 460
+        const int AdvH = 336;
 
         readonly JavaScriptSerializer _js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
         readonly ComboBox _cbStrategy;
@@ -36,7 +50,12 @@ namespace AutoWarp
         readonly NumericUpDown _numBurnedTtl;
         readonly CheckBox _cbUpdate;
         readonly NumericUpDown _numUpdateHours;
+        readonly CheckBox _chkAdv;
+        readonly Panel _advPanel;
+        readonly Label _lblStrategyHint;
+        readonly Label _lblStatus;
         readonly Label _lblError;
+        readonly Button _btnReset;
         readonly Button _btnSave;
         readonly Button _btnCancel;
         readonly AppConfig _current;
@@ -53,29 +72,53 @@ namespace AutoWarp
             BackColor = Bg;
             ForeColor = Fg;
             Font = new Font("Segoe UI", 9f);
-            ClientSize = new Size(560, 730);
 
-            int y = 16;
-            Label title = MakeLabel("Como o AutoWARP resolve o limite", Fg, true);
-            title.SetBounds(16, y, 520, 20); y += 24;
-            Label sub = MakeLabel("A cota gratuita é cobrada por IP de saída. Os IPs do WARP são divididos com outros usuários; um proxy próprio muda a saída do CLI.", FgDim, false);
-            sub.SetBounds(16, y, 528, 30); y += 38;
+            // ---------- cabeçalho ----------
+            Label title = MakeLabel("Configurações do AutoWARP", Fg, true, 12f);
+            title.SetBounds(Pad, 12, CardW, 24);
+            Label sub = MakeLabel("O padrão já funciona — não precisa mexer em nada. Mexa aqui só se quiser escolher o que acontece quando o limite diário bate.", FgDim, false, 8.25f);
+            sub.SetBounds(Pad, 40, CardW, 30);
+            _lblStatus = MakeLabel(StatusText(), FgDim, false, 8.25f);
+            _lblStatus.SetBounds(Pad, 78, CardW, 16);
 
-            Label l1 = MakeLabel("Estratégia", Fg, true);
-            l1.SetBounds(16, y, 300, 18); y += 20;
+            // ---------- cartão 1: escolha principal ----------
+            Panel card1 = MakeCard(Card1Y, Card1H, "1. Quando o limite diário bater");
             _cbStrategy = new ComboBox();
             _cbStrategy.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cbStrategy.Items.Add("Só WARP (comportamento antigo)");
-            _cbStrategy.Items.Add("WARP primeiro; proxy depois de N tentativas sem progresso");
-            _cbStrategy.Items.Add("Só proxy (usa o proxy desde o primeiro limite)");
-            if (cfg.strategy == "warp") _cbStrategy.SelectedIndex = 0;
+            _cbStrategy.Items.Add("Trocar o IP automaticamente (recomendado)");
+            _cbStrategy.Items.Add("Só trocar pelo WARP");
+            _cbStrategy.Items.Add("Usar apenas o meu proxy");
+            if (cfg.strategy == "warp") _cbStrategy.SelectedIndex = 1;
             else if (cfg.strategy == "proxy") _cbStrategy.SelectedIndex = 2;
-            else _cbStrategy.SelectedIndex = 1;
+            else _cbStrategy.SelectedIndex = 0;
             StyleCombo(_cbStrategy);
-            _cbStrategy.SetBounds(16, y, 528, 24); y += 34;
+            _cbStrategy.SetBounds(12, 36, CardW - 24, 26);
+            _lblStrategyHint = MakeLabel("", FgDim, false, 8.25f);
+            _lblStrategyHint.SetBounds(12, 66, CardW - 24, 30);
+            card1.Controls.Add(_cbStrategy);
+            card1.Controls.Add(_lblStrategyHint);
 
-            Label l2 = MakeLabel("Proxies (um por linha) — http:// ou https://, com usuário:senha@ se precisar", Fg, true);
-            l2.SetBounds(16, y, 520, 18); y += 20;
+            // ---------- cartão 2: saídas alternativas ----------
+            Panel card2 = MakeCard(Card2Y, Card2H, "2. Se o WARP não resolver, tente também");
+
+            _cbClean = new CheckBox();
+            _cbClean.Text = "Outros servidores do WARP (recomendado)";
+            _cbClean.Checked = cfg.cleanEnabled;
+            StyleCheck(_cbClean);
+            _cbClean.SetBounds(12, 34, CardW - 24, 22);
+            Label hClean = MakeLabel("Gira por outros servidores da Cloudflare para conseguir um IP diferente.", FgDim, false, 8.25f);
+            hClean.SetBounds(32, 55, CardW - 48, 16);
+
+            _cbTor = new CheckBox();
+            _cbTor.Text = "Tor (última alternativa se você não usa proxy)";
+            _cbTor.Checked = cfg.torEnabled;
+            StyleCheck(_cbTor);
+            _cbTor.SetBounds(12, 76, CardW - 24, 22);
+            Label hTor = MakeLabel("Baixa o Tor portátil na primeira vez (~15 MB); não instala nada no PC.", FgDim, false, 8.25f);
+            hTor.SetBounds(32, 97, CardW - 48, 16);
+
+            Label lProxy = MakeLabel("Meus proxies (opcional)", Fg, true, 8.25f);
+            lProxy.SetBounds(12, 117, CardW - 24, 16);
             _txtProxies = new TextBox();
             _txtProxies.Multiline = true;
             _txtProxies.ScrollBars = ScrollBars.Vertical;
@@ -89,39 +132,52 @@ namespace AutoWarp
             }
             _txtProxies.Text = sb.ToString();
             StyleInput(_txtProxies);
-            _txtProxies.SetBounds(16, y, 528, 92); y += 100;
+            _txtProxies.SetBounds(12, 135, CardW - 24, 46);
+            Label hProxy = MakeLabel("Um por linha, ex.: http://usuario:senha@servidor:porta — deixe vazio se não tem.", FgDim, false, 8.25f);
+            hProxy.SetBounds(12, 184, CardW - 24, 16);
 
-            Label l3 = MakeLabel("Tentativas no WARP antes de passar ao proxy", Fg, true);
-            l3.SetBounds(16, y, 340, 18);
-            _numAttempts = new NumericUpDown();
-            _numAttempts.Minimum = 1; _numAttempts.Maximum = 100;
-            _numAttempts.Value = Clamp(cfg.warpAttemptsBeforeProxy, 1, 100);
-            StyleNum(_numAttempts);
-            _numAttempts.SetBounds(400, y - 2, 144, 24);
-            y += 32;
+            card2.Controls.Add(_cbClean);
+            card2.Controls.Add(hClean);
+            card2.Controls.Add(_cbTor);
+            card2.Controls.Add(hTor);
+            card2.Controls.Add(lProxy);
+            card2.Controls.Add(_txtProxies);
+            card2.Controls.Add(hProxy);
 
-            Label l4 = MakeLabel("Voltar ao WARP após (minutos sem nenhum limite)", Fg, true);
-            l4.SetBounds(16, y, 340, 18);
-            _numReturn = new NumericUpDown();
-            _numReturn.Minimum = 1; _numReturn.Maximum = 1440;
-            _numReturn.Value = Clamp(cfg.proxyReturnMinutes, 1, 1440);
-            StyleNum(_numReturn);
-            _numReturn.SetBounds(400, y - 2, 144, 24);
-            y += 40;
+            // ---------- alternador dos ajustes avançados ----------
+            _chkAdv = new CheckBox();
+            _chkAdv.Text = "Mostrar ajustes avançados (tentativas, servidores, atualização)";
+            _chkAdv.BackColor = Color.Transparent;
+            _chkAdv.ForeColor = Accent;
+            _chkAdv.Font = new Font("Segoe UI", 8.25f);
+            _chkAdv.SetBounds(Pad, ToggleY, CardW, 22);
 
-            // ---------- v4: cascata de saída ----------
-            Label l5 = MakeLabel("Cascata de saída após o WARP (só usada se a estratégia não for Só WARP / Só proxy)", Fg, true);
-            l5.SetBounds(16, y, 528, 18); y += 22;
+            // ---------- painel avançado ----------
+            _advPanel = new Panel();
+            _advPanel.BackColor = Surface;
+            _advPanel.SetBounds(Pad, AdvY, CardW, AdvH);
+            _advPanel.Visible = false;
 
-            _cbClean = new CheckBox();
-            _cbClean.Text = "Usar clean endpoint do WARP (troca o endpoint do túnel)";
-            _cbClean.Checked = cfg.cleanEnabled;
-            _cbClean.ForeColor = Fg;
-            _cbClean.BackColor = Bg;
-            _cbClean.SetBounds(16, y, 528, 20); y += 24;
+            Label advTitle = MakeLabel("Ajustes avançados", Fg, true, 9f);
+            advTitle.SetBounds(12, 12, CardW - 24, 18);
+            Label advHint = MakeLabel("Quantas tentativas antes de passar para a próxima saída e outros números.", FgDim, false, 8.25f);
+            advHint.SetBounds(12, 31, CardW - 24, 16);
+            _advPanel.Controls.Add(advTitle);
+            _advPanel.Controls.Add(advHint);
 
-            Label l6 = MakeLabel("Endpoints clean (um por linha; IP ou IP:porta; vazio = lista padrão)", Fg, true);
-            l6.SetBounds(16, y, 520, 18); y += 20;
+            _numAttempts = MakeNum(1, 100, Clamp(cfg.warpAttemptsBeforeProxy, 1, 100));
+            Row(_advPanel, MakeLabel("Tentativas no WARP antes de trocar de saída", Fg, false, 8.25f), _numAttempts, 54);
+            _numReturn = MakeNum(1, 1440, Clamp(cfg.proxyReturnMinutes, 1, 1440));
+            Row(_advPanel, MakeLabel("Voltar a usar o WARP depois de (minutos sem limite)", Fg, false, 8.25f), _numReturn, 82);
+            _numCleanAttempts = MakeNum(1, 100, Clamp(cfg.cleanAttemptsBeforeNext, 1, 100));
+            Row(_advPanel, MakeLabel("Tentativas nos outros servidores antes do Tor", Fg, false, 8.25f), _numCleanAttempts, 110);
+            _numTorAttempts = MakeNum(1, 100, Clamp(cfg.torAttemptsBeforeNext, 1, 100));
+            Row(_advPanel, MakeLabel("Tentativas no Tor antes do proxy", Fg, false, 8.25f), _numTorAttempts, 138);
+            _numBurnedTtl = MakeNum(0, 4320, Clamp(cfg.burnedTtlMinutes, 0, 4320));
+            Row(_advPanel, MakeLabel("Esquecer IP com limite após (min.; 0 = meia-noite)", Fg, false, 8.25f), _numBurnedTtl, 166);
+
+            Label lEndpoints = MakeLabel("Servidores do WARP (opcional — um por linha; IP ou IP:porta; vazio = lista padrão)", Fg, false, 8.25f);
+            lEndpoints.SetBounds(12, 198, CardW - 24, 16);
             _txtEndpoints = new TextBox();
             _txtEndpoints.Multiline = true;
             _txtEndpoints.ScrollBars = ScrollBars.Vertical;
@@ -135,60 +191,32 @@ namespace AutoWarp
             }
             _txtEndpoints.Text = se.ToString();
             StyleInput(_txtEndpoints);
-            _txtEndpoints.SetBounds(16, y, 528, 56); y += 64;
-
-            Label l7 = MakeLabel("Tentativas no clean endpoint antes do Tor", Fg, true);
-            l7.SetBounds(16, y, 340, 18);
-            _numCleanAttempts = new NumericUpDown();
-            _numCleanAttempts.Minimum = 1; _numCleanAttempts.Maximum = 100;
-            _numCleanAttempts.Value = Clamp(cfg.cleanAttemptsBeforeNext, 1, 100);
-            StyleNum(_numCleanAttempts);
-            _numCleanAttempts.SetBounds(400, y - 2, 144, 24);
-            y += 32;
-
-            _cbTor = new CheckBox();
-            _cbTor.Text = "Usar Tor como próxima etapa (baixa o Tor portátil na 1ª vez)";
-            _cbTor.Checked = cfg.torEnabled;
-            _cbTor.ForeColor = Fg;
-            _cbTor.BackColor = Bg;
-            _cbTor.SetBounds(16, y, 528, 20); y += 24;
-
-            Label l8 = MakeLabel("Tentativas no Tor antes do proxy", Fg, true);
-            l8.SetBounds(16, y, 340, 18);
-            _numTorAttempts = new NumericUpDown();
-            _numTorAttempts.Minimum = 1; _numTorAttempts.Maximum = 100;
-            _numTorAttempts.Value = Clamp(cfg.torAttemptsBeforeNext, 1, 100);
-            StyleNum(_numTorAttempts);
-            _numTorAttempts.SetBounds(400, y - 2, 144, 24);
-            y += 32;
-
-            Label l9 = MakeLabel("IP queimado expira em (minutos; 0 = próximo 00:00 UTC)", Fg, true);
-            l9.SetBounds(16, y, 340, 18);
-            _numBurnedTtl = new NumericUpDown();
-            _numBurnedTtl.Minimum = 0; _numBurnedTtl.Maximum = 4320;
-            _numBurnedTtl.Value = Clamp(cfg.burnedTtlMinutes, 0, 4320);
-            StyleNum(_numBurnedTtl);
-            _numBurnedTtl.SetBounds(400, y - 2, 144, 24);
-            y += 32;
+            _txtEndpoints.SetBounds(12, 217, CardW - 24, 44);
+            _advPanel.Controls.Add(lEndpoints);
+            _advPanel.Controls.Add(_txtEndpoints);
 
             _cbUpdate = new CheckBox();
-            _cbUpdate.Text = "Verificar atualizações (só avisa; nunca atualiza sozinho)";
+            _cbUpdate.Text = "Avisar no log quando sair versão nova (nunca atualiza sozinho)";
             _cbUpdate.Checked = cfg.updateCheckEnabled;
-            _cbUpdate.ForeColor = Fg;
-            _cbUpdate.BackColor = Bg;
-            _cbUpdate.SetBounds(16, y, 528, 20); y += 24;
+            StyleCheck(_cbUpdate);
+            _cbUpdate.SetBounds(12, 269, CardW - 24, 22);
+            _advPanel.Controls.Add(_cbUpdate);
 
-            Label l10 = MakeLabel("Verificar atualizações a cada (horas)", Fg, true);
-            l10.SetBounds(16, y, 340, 18);
-            _numUpdateHours = new NumericUpDown();
-            _numUpdateHours.Minimum = 1; _numUpdateHours.Maximum = 168;
-            _numUpdateHours.Value = Clamp(cfg.updateCheckIntervalHours, 1, 168);
-            StyleNum(_numUpdateHours);
-            _numUpdateHours.SetBounds(400, y - 2, 144, 24);
-            y += 34;
+            _numUpdateHours = MakeNum(1, 168, Clamp(cfg.updateCheckIntervalHours, 1, 168));
+            Row(_advPanel, MakeLabel("Verificar a cada (horas)", Fg, false, 8.25f), _numUpdateHours, 299);
 
-            _lblError = MakeLabel("", Color.FromArgb(248, 113, 113), false);
-            _lblError.SetBounds(16, y, 528, 18); y += 24;
+            // ---------- rodapé ----------
+            _lblError = MakeLabel("", Warn, false, 8.25f);
+            _lblError.SetBounds(Pad, AdvY, CardW, 20);
+
+            _btnReset = new Button();
+            _btnReset.Text = "Restaurar padrão";
+            _btnReset.BackColor = Surface;
+            _btnReset.ForeColor = FgDim;
+            _btnReset.FlatStyle = FlatStyle.Flat;
+            _btnReset.FlatAppearance.BorderColor = Border;
+            _btnReset.SetBounds(Pad, AdvY + 26, 150, 30);
+            _btnReset.Click += delegate { ResetToDefaults(); };
 
             _btnSave = new Button();
             _btnSave.Text = "Salvar";
@@ -196,7 +224,7 @@ namespace AutoWarp
             _btnSave.ForeColor = Color.FromArgb(12, 16, 22);
             _btnSave.FlatStyle = FlatStyle.Flat;
             _btnSave.FlatAppearance.BorderSize = 0;
-            _btnSave.SetBounds(336, y, 100, 30);
+            _btnSave.SetBounds(W - Pad - 208, AdvY + 26, 100, 30);
             _btnSave.Click += delegate { Save(); };
 
             _btnCancel = new Button();
@@ -205,51 +233,73 @@ namespace AutoWarp
             _btnCancel.ForeColor = Fg;
             _btnCancel.FlatStyle = FlatStyle.Flat;
             _btnCancel.FlatAppearance.BorderColor = Border;
-            _btnCancel.SetBounds(444, y, 100, 30);
+            _btnCancel.SetBounds(W - Pad - 100, AdvY + 26, 100, 30);
             _btnCancel.Click += delegate { Close(); };
-            Controls.Add(_btnSave);
-            Controls.Add(_btnCancel);
 
             Controls.Add(title);
             Controls.Add(sub);
-            Controls.Add(l1);
-            Controls.Add(_cbStrategy);
-            Controls.Add(l2);
-            Controls.Add(_txtProxies);
-            Controls.Add(l3);
-            Controls.Add(_numAttempts);
-            Controls.Add(l4);
-            Controls.Add(_numReturn);
-            Controls.Add(l5);
-            Controls.Add(_cbClean);
-            Controls.Add(l6);
-            Controls.Add(_txtEndpoints);
-            Controls.Add(l7);
-            Controls.Add(_numCleanAttempts);
-            Controls.Add(_cbTor);
-            Controls.Add(l8);
-            Controls.Add(_numTorAttempts);
-            Controls.Add(l9);
-            Controls.Add(_numBurnedTtl);
-            Controls.Add(_cbUpdate);
-            Controls.Add(l10);
-            Controls.Add(_numUpdateHours);
+            Controls.Add(_lblStatus);
+            Controls.Add(card1);
+            Controls.Add(card2);
+            Controls.Add(_chkAdv);
+            Controls.Add(_advPanel);
             Controls.Add(_lblError);
+            Controls.Add(_btnReset);
+            Controls.Add(_btnSave);
+            Controls.Add(_btnCancel);
+
+            _cbStrategy.SelectedIndexChanged += delegate { StrategyChanged(); };
+            _chkAdv.CheckedChanged += delegate { ApplyAdvanced(_chkAdv.Checked); };
+
             AcceptButton = _btnSave;
             CancelButton = _btnCancel;
+            StrategyChanged();
+            ApplyAdvanced(false);
         }
 
         static decimal Clamp(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
-        Label MakeLabel(string text, Color color, bool bold)
+        // ---------- construção de controles ----------
+        Label MakeLabel(string text, Color color, bool bold, float size)
         {
             Label l = new Label();
             l.Text = text;
             l.ForeColor = color;
-            l.BackColor = Bg;
+            l.BackColor = Color.Transparent;
             l.AutoSize = false;
-            try { if (bold) l.Font = new Font(l.Font, FontStyle.Bold); } catch { }
+            l.Font = new Font("Segoe UI", size, bold ? FontStyle.Bold : FontStyle.Regular);
             return l;
+        }
+
+        Panel MakeCard(int y, int h, string titleText)
+        {
+            Panel p = new Panel();
+            p.BackColor = Surface;
+            p.SetBounds(Pad, y, CardW, h);
+            Label t = MakeLabel(titleText, Fg, true, 9f);
+            t.SetBounds(12, 10, CardW - 24, 18);
+            p.Controls.Add(t);
+            return p;
+        }
+
+        NumericUpDown MakeNum(int min, int max, decimal value)
+        {
+            NumericUpDown n = new NumericUpDown();
+            n.Minimum = min;
+            n.Maximum = max;
+            n.Value = value;
+            n.BackColor = Surface;
+            n.ForeColor = Fg;
+            n.BorderStyle = BorderStyle.FixedSingle;
+            return n;
+        }
+
+        static void Row(Panel p, Label label, Control num, int y)
+        {
+            label.SetBounds(12, y + 3, CardW - 24 - 144 - 16, 18);
+            num.SetBounds(CardW - 12 - 144, y, 144, 24);
+            p.Controls.Add(label);
+            p.Controls.Add(num);
         }
 
         void StyleCombo(ComboBox c)
@@ -266,11 +316,79 @@ namespace AutoWarp
             t.BorderStyle = BorderStyle.FixedSingle;
         }
 
-        void StyleNum(NumericUpDown n)
+        void StyleCheck(CheckBox c)
         {
-            n.BackColor = Surface;
-            n.ForeColor = Fg;
-            n.BorderStyle = BorderStyle.FixedSingle;
+            c.BackColor = Color.Transparent;
+            c.ForeColor = Fg;
+        }
+
+        // ---------- comportamento ----------
+        void StrategyChanged()
+        {
+            int i = _cbStrategy.SelectedIndex;
+            if (i == 1)
+                _lblStrategyHint.Text = "Só troca o IP pelo WARP. Não usa outros servidores, Tor nem proxy.";
+            else if (i == 2)
+                _lblStrategyHint.Text = "Usa o proxy da lista abaixo desde o primeiro limite. Precisa ter pelo menos um proxy preenchido.";
+            else
+                _lblStrategyHint.Text = "Troca o IP pelo WARP e, se não melhorar, tenta outros servidores do WARP e depois o Tor. O proxy (se você tiver) entra por último.";
+            _lblError.Text = "";
+        }
+
+        void ApplyAdvanced(bool on)
+        {
+            _advPanel.Visible = on;
+            int fy = on ? AdvY + AdvH + 6 : AdvY;
+            _lblError.SetBounds(Pad, fy, CardW, 20);
+            _btnReset.SetBounds(Pad, fy + 26, 150, 30);
+            _btnSave.SetBounds(W - Pad - 208, fy + 26, 100, 30);
+            _btnCancel.SetBounds(W - Pad - 100, fy + 26, 100, 30);
+            ClientSize = new Size(W, fy + 26 + 30 + 14);
+            if (IsHandleCreated)
+            {
+                Rectangle wa = Screen.FromControl(this).WorkingArea;
+                if (Top + Height > wa.Bottom) Top = Math.Max(wa.Top, wa.Bottom - Height);
+                if (Top < wa.Top) Top = wa.Top;
+            }
+        }
+
+        void ResetToDefaults()
+        {
+            _cbStrategy.SelectedIndex = 0;
+            _txtProxies.Text = "";
+            _numAttempts.Value = 5;
+            _numReturn.Value = 60;
+            _cbClean.Checked = true;
+            _txtEndpoints.Text = "";
+            _numCleanAttempts.Value = 2;
+            _cbTor.Checked = true;
+            _numTorAttempts.Value = 2;
+            _numBurnedTtl.Value = 0;
+            _cbUpdate.Checked = true;
+            _numUpdateHours.Value = 24;
+            _lblError.Text = "";
+        }
+
+        // Linha de situação no topo, lida do state.json (opcional).
+        string StatusText()
+        {
+            try
+            {
+                if (!File.Exists(Paths.StateFile)) return "Ainda sem registro de uso — o AutoWARP começa a trabalhar quando o limite bater.";
+                Dictionary<string, object> st = _js.DeserializeObject(File.ReadAllText(Paths.StateFile, Encoding.UTF8)) as Dictionary<string, object>;
+                if (st == null) return "";
+                Dictionary<string, object> ex = st.ContainsKey("exit") ? st["exit"] as Dictionary<string, object> : null;
+                string leg = ex != null && ex.ContainsKey("leg") && ex["leg"] != null ? Convert.ToString(ex["leg"]) : "warp";
+                string ip = ex != null && ex.ContainsKey("lastEgressIp") && ex["lastEgressIp"] != null ? Convert.ToString(ex["lastEgressIp"]) : "";
+                string label;
+                if (leg == "clean") label = "outros servidores do WARP";
+                else if (leg == "tor") label = "Tor";
+                else if (leg == "proxy") label = "proxy";
+                else label = "WARP";
+                if (ip.Length == 0) return "Situação agora: usando " + label + ".";
+                return "Situação agora: saindo por " + label + " · IP " + ip + ".";
+            }
+            catch { return ""; }
         }
 
         // Grava no config.json preservando as outras chaves; o motor recarrega sozinho.
@@ -278,7 +396,8 @@ namespace AutoWarp
         {
             try
             {
-                string strategy = _cbStrategy.SelectedIndex == 0 ? "warp" : (_cbStrategy.SelectedIndex == 2 ? "proxy" : "warp-then-proxy");
+                _lblError.Text = "";
+                string strategy = _cbStrategy.SelectedIndex == 1 ? "warp" : (_cbStrategy.SelectedIndex == 2 ? "proxy" : "warp-then-proxy");
                 List<string> proxies = new List<string>();
                 foreach (string raw in _txtProxies.Text.Split(new string[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries))
                 {
@@ -286,20 +405,20 @@ namespace AutoWarp
                     if (s.Length == 0) continue;
                     if (s.ToLowerInvariant().StartsWith("socks"))
                     {
-                        _lblError.Text = "socks não é verificado nesta versão; use um proxy http:// ou https://.";
+                        _lblError.Text = "Esse tipo de proxy (socks) ainda não é aceito. Use um endereço http:// ou https://.";
                         return;
                     }
                     Uri u;
                     if (!Uri.TryCreate(s, UriKind.Absolute, out u) || (u.Scheme != Uri.UriSchemeHttp && u.Scheme != Uri.UriSchemeHttps) || u.Host.Length == 0)
                     {
-                        _lblError.Text = "URL de proxy inválida: " + s;
+                        _lblError.Text = "Proxy inválido: " + s + " — o formato é http://usuario:senha@servidor:porta";
                         return;
                     }
                     proxies.Add(s);
                 }
                 if (strategy == "proxy" && proxies.Count == 0)
                 {
-                    _lblError.Text = "Só-proxy precisa de pelo menos um proxy na lista.";
+                    _lblError.Text = "Para usar só o proxy, preencha pelo menos um proxy na lista.";
                     return;
                 }
                 List<string> endpoints = new List<string>();
@@ -313,7 +432,7 @@ namespace AutoWarp
                     IPAddress parsedIp;
                     if (!IPAddress.TryParse(hostPart, out parsedIp))
                     {
-                        _lblError.Text = "Endpoint clean inválido: " + rawEp;
+                        _lblError.Text = "Servidor do WARP inválido: " + rawEp + " — use um IP, ex.: 162.159.192.1";
                         return;
                     }
                     if (ep.IndexOf(':') < 0) ep = ep + ":2408";
@@ -346,7 +465,7 @@ namespace AutoWarp
                 Logger.Write("config salva pelo painel (strategy=" + strategy + ", proxies=" + proxies.Count + ", clean=" + _cbClean.Checked + ", tor=" + _cbTor.Checked + ")");
                 if (Environment.GetEnvironmentVariable("AUTOWARP_NO_BALLOON") != "1")
                 {
-                    MessageBox.Show(this, "Configuração salva. O AutoWARP recarrega a config sozinho em poucos segundos.", "AutoWARP", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    MessageBox.Show(this, "Configuração salva. O AutoWARP passa a usar isso sozinho em poucos segundos.", "AutoWARP", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 }
                 Close();
             }

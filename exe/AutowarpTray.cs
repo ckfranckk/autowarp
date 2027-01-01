@@ -31,9 +31,9 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("AutoWARP")]
 [assembly: System.Reflection.AssemblyProduct("AutoWARP")]
 [assembly: System.Reflection.AssemblyDescription("Troca o IP do Cloudflare WARP e reenvia a continuação no limite gratuito")]
-[assembly: System.Reflection.AssemblyVersion("4.0.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("4.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("4.0.0")]
+[assembly: System.Reflection.AssemblyVersion("4.1.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("4.1.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("4.1.0")]
 
 namespace AutoWarp
 {
@@ -375,7 +375,7 @@ namespace AutoWarp
 
     internal sealed class Engine
     {
-        public const string Version = "4.0.0";
+        public const string Version = "4.1.0";
 
         static readonly string[] LimitPatterns = new string[] {
             @"provider\.free-limit",
