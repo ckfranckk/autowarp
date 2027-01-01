@@ -35,6 +35,7 @@ const save = () => fs.writeFileSync(stateFile, JSON.stringify(st));
 if (action === 'status') { console.log(st.connected ? 'Status update: Connected\\nNetwork: healthy' : 'Status update: Disconnected'); process.exit(0); }
 if (action === 'mode') { st.mode = args[1]; save(); process.exit(0); }
 if (action === 'disconnect') { st.connected = false; save(); process.exit(0); }
+if (action === 'registration') { process.exit(0); }
 if (action === 'tunnel') {
   const sub = args[1];
   if (sub === 'protocol') st.protocol = args[3] || '';

@@ -31,9 +31,9 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("AutoWARP")]
 [assembly: System.Reflection.AssemblyProduct("AutoWARP")]
 [assembly: System.Reflection.AssemblyDescription("Troca o IP do Cloudflare WARP e reenvia a continuação no limite gratuito")]
-[assembly: System.Reflection.AssemblyVersion("4.1.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("4.1.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("4.1.0")]
+[assembly: System.Reflection.AssemblyVersion("4.1.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("4.1.1.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("4.1.1")]
 
 namespace AutoWarp
 {
@@ -375,7 +375,7 @@ namespace AutoWarp
 
     internal sealed class Engine
     {
-        public const string Version = "4.1.0";
+        public const string Version = "4.1.1";
 
         static readonly string[] LimitPatterns = new string[] {
             @"provider\.free-limit",
@@ -1889,6 +1889,11 @@ namespace AutoWarp
 
         string WarpRun(CancellationToken t, int timeoutMs, params string[] args)
         {
+            return WarpRunInternal(t, timeoutMs, true, args);
+        }
+
+        string WarpRunInternal(CancellationToken t, int timeoutMs, bool attemptRegistration, params string[] args)
+        {
             string cli = FindWarpCli();
             if (cli.Length == 0) throw new Exception("warp-cli.exe não encontrado (Cloudflare WARP instalado?)");
             List<string> all = new List<string>();
@@ -1930,6 +1935,19 @@ namespace AutoWarp
                 if (proc.ExitCode != 0)
                 {
                     string detail = errStr.Length > 0 ? errStr : (outStr.Length > 0 ? outStr : ("código " + proc.ExitCode));
+                    if (attemptRegistration && (detail.IndexOf("Missing registration", StringComparison.OrdinalIgnoreCase) >= 0 || detail.IndexOf("registration new", StringComparison.OrdinalIgnoreCase) >= 0))
+                    {
+                        try
+                        {
+                            Logger.Write("WARP: detectado 'Missing registration'; tentando 'warp-cli registration new' automaticamente...");
+                            WarpRunInternal(t, 30000, false, "registration", "new");
+                            return WarpRunInternal(t, timeoutMs, false, args);
+                        }
+                        catch (Exception regEx)
+                        {
+                            Logger.Write("aviso: falha ao registrar WARP automaticamente: " + regEx.Message);
+                        }
+                    }
                     throw new Exception(Truncate(detail, 300));
                 }
                 return outStr;

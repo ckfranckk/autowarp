@@ -12,7 +12,7 @@ import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const SCRIPT = fileURLToPath(import.meta.url);
-const VERSION = '4.1.0';
+const VERSION = '4.1.1';
 const HOME = os.homedir();
 const APPDATA = process.env.APPDATA || path.join(HOME, 'AppData', 'Roaming');
 const LOCALAPPDATA = process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local');
@@ -301,9 +301,27 @@ function warpPaths(cfg) {
   return { cli: '', prefix: [] };
 }
 
-function warpRun(cfg, args, timeout = 15000) {
+async function warpRun(cfg, args, timeout = 15000) {
   const w = warpPaths(cfg);
   if (!w.cli) return Promise.reject(new Error('warp-cli.exe não encontrado (Cloudflare WARP instalado?)'));
+  try {
+    return await warpRunRaw(w, cfg, args, timeout);
+  } catch (err) {
+    const msg = String(err.message || '');
+    if (msg.includes('Missing registration') || msg.includes('registration new')) {
+      log('WARP: detectado "Missing registration"; tentando "warp-cli registration new" automaticamente...');
+      try {
+        await warpRunRaw(w, cfg, ['registration', 'new'], 30000);
+        return await warpRunRaw(w, cfg, args, timeout);
+      } catch (regErr) {
+        log('aviso: falha ao registrar WARP automaticamente: ' + regErr.message);
+      }
+    }
+    throw err;
+  }
+}
+
+function warpRunRaw(w, cfg, args, timeout) {
   return new Promise((resolve, reject) => {
     execFile(w.cli, [...w.prefix, '--no-ansi', ...args], { windowsHide: true, timeout, maxBuffer: 256 * 1024 }, (error, stdout, stderr) => {
       if (error) return reject(new Error(String(stderr || stdout || error.message).trim().slice(0, 300)));
