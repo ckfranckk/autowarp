@@ -2,7 +2,7 @@
 
 Troca o IP do Cloudflare WARP e reenvia a continuação quando qualquer CLI da família OpenCode (OpenCode, SpikerCode, Archive Code, LarpCode e forks) bate no limite de uso gratuito. Funciona para todas ao mesmo tempo: vigia os serviços locais de cada uma pelo mesmo HTTP delas próprias (`/api/info`, `/api/session`), então a sessão continuada é a mesma que está aberta no terminal.
 
-Só usa a biblioteca padrão do Node. Nada é enviado para fora da máquina tirando as chamadas que o próprio motor já faria (o `cdn-cgi/trace` da Cloudflare para conferir o IP, e o `warp-cli` local).
+Só usa a biblioteca padrão do Node. Nada é enviado para fora da máquina além do que o próprio motor já faria: o `cdn-cgi/trace` da Cloudflare para conferir o IP, o `warp-cli` local, a consulta à API do GitHub para ver se há release nova (v4, só avisa) e, quando a cascata v4 chega na perna Tor, o download único do tor expert bundle do Tor Project.
 
 ## Requisitos
 
@@ -16,7 +16,7 @@ Baixe o **AutoWarp.exe** em [Releases](https://github.com/ckfranckk/autowarp/rel
 
 - Ícone ciano = ativo. Cinza = desativado.
 - Botão direito no ícone: **Desativar/Ativar**, **Configurações…**, **Abrir log**, **Abrir pasta de dados**, **Mostrar notificações**, **Iniciar com o Windows**, **Sair**.
-- **Configurações…** abre o painel de configuração: **estratégia** de saída (Só WARP / WARP primeiro, proxy depois de N tentativas sem progresso / Só proxy), a lista de **proxies** (um por linha, `http://` ou `https://`, com `usuario:senha@` se precisar), **tentativas no WARP antes de passar ao proxy** e **minutos sem limite para voltar ao WARP**. Ao salvar, o motor recarrega a config sozinho em poucos segundos, sem reiniciar nada.
+- **Configurações…** abre o painel de configuração: **estratégia** de saída (Só WARP / WARP primeiro, cascata e proxy depois / Só proxy), a lista de **proxies** (um por linha, `http://` ou `https://`, com `usuario:senha@` se precisar), **tentativas no WARP antes de passar à próxima etapa** e **minutos sem limite para voltar ao WARP**, além dos controles da cascata v4: **clean endpoint** (com a lista de endpoints, vazio = lista padrão), **Tor**, tentativas por etapa, validade do **IP queimado** e a **verificação de atualização** (só avisa, nunca atualiza sozinho). Ao salvar, o motor recarrega a config sozinho em poucos segundos, sem reiniciar nada.
 - **Abrir log** (ou clique no aviso) abre o visualizador de log embutido, sem abrir o Bloco de Notas: janela escura e leve com filtros **Tudo / Trocas de IP / Erros e avisos / Sistema** (com contagem), busca por texto (ignora acentos e aceita vários termos), cores por tipo de evento (troca de IP em andamento, sucesso, aviso, erro), cópia da linha selecionada (`Ctrl+C`), `F5` para recarregar, **Ao vivo** ligado por padrão e botão **Abrir pasta**. `Esc` limpa a busca ou fecha a janela. Mostra as últimas 4000 linhas do `autowarp.log`.
 - Avisos pequenos no canto inferior direito da tela quando há algo a mostrar: **Rotacionando IP...**, **IP rotacionado** (com o novo IP) ou **Falha ao rotacionar IP** (com o motivo), além do limite detectado e da continuação enviada. Aparecem só na hora do evento, somem sozinhos e não roubam o foco; clique para abrir o visualizador de log.
 - Para desligar esses avisos: botão direito no ícone → desmarque **Mostrar notificações** (a escolha fica salva em `%LOCALAPPDATA%\autowarp\prefs.json`).
@@ -114,11 +114,21 @@ Cada arquivo é testado com `GET /api/info` (Basic `opencode:<password>`); só e
   "strategy": "warp-then-proxy",
   "proxies": [],
   "warpAttemptsBeforeProxy": 5,
-  "proxyReturnMinutes": 60
+  "proxyReturnMinutes": 60,
+  "cleanEnabled": true,
+  "torEnabled": true,
+  "warpAttemptsBeforeNext": 5,
+  "cleanAttemptsBeforeNext": 2,
+  "torAttemptsBeforeNext": 2,
+  "burnedTtlMinutes": 0,
+  "cleanEndpoints": [],
+  "tor": { "httpPort": 8080, "socksPort": 9050, "controlPort": 9051, "dir": "" },
+  "updateCheckEnabled": true,
+  "updateCheckIntervalHours": 24
 }
 ```
 
-`patterns` acrescenta regex ao classificador de limite. `continuation` troca o texto enviado. `serviceFiles`/`limitsFiles` apontam arquivos específicos (e `discovery: "listed"` restringe a descoberta a eles). Estado, log e pid ficam na mesma pasta: `state.json`, `autowarp.log`, `daemon.pid`; a preferência de avisos do tray fica em `prefs.json`.
+`patterns` acrescenta regex ao classificador de limite. `continuation` troca o texto enviado. `serviceFiles`/`limitsFiles` apontam arquivos específicos (e `discovery: "listed"` restringe a descoberta a eles). Estado, log e pid ficam na mesma pasta: `state.json`, `autowarp.log`, `daemon.pid`; a preferência de avisos do tray fica em `prefs.json`; os IPs queimados ficam em `burned.json`.
 
 ### Estratégia de saída (v3)
 
@@ -130,14 +140,35 @@ A cota gratuita de alguns provedores é cobrada por **IP de saída** — e os IP
 
 O egresso do proxy é conferido com um túnel CONNECT até o `ipProbeUrl` antes de ativar; proxies `socks5` são recusados com aviso (use um proxy `http://`/`https://`). Para aplicar, o AutoWARP grava `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` no campo `env` de cada `service*.json` da família OpenCode e reinicia o serviço pelo `opencode-cli.exe service restart` — o mesmo mecanismo que o próprio SpikerCode usa. O painel **Configurações…** do tray edita essas chaves; a config é recarregada quente, sem reiniciar o motor.
 
+### Cascata de saída (v4)
+
+Em `warp-then-proxy` (padrão), quando o WARP não resolve, o AutoWARP percorre uma cascata de saídas antes de cair no proxy (que só entra se você tiver proxies configurados):
+
+**WARP → clean endpoint → Tor → proxy**
+
+- **IP queimado (sempre):** quando um limite bate ou volta depois de uma continuação, o IP de saída daquele momento vai para `burned.json` (com validade `burnedTtlMinutes`; `0` = expira no próximo 00:00 UTC, quando a cota diária dos provedores zera). Um IP queimado é recusado nas próximas tentativas — o WARP reconecta de novo, o Tor roda `NEWNYM`, etc.
+- **Perna clean endpoint:** cada tentativa sem progresso no WARP muda o endpoint do túnel (`warp-cli tunnel protocol set WireGuard`, `tunnel endpoint set IP:2408`, `tunnel rotate-keys`, `connect`) girando por uma lista de 27 endpoints da Cloudflare embutida (`cleanEndpoints` na config sobrescreve; aceita `IP` ou `IP:porta`). A troca só é aceita se o tráfego sair pelo túnel e o IP de saída mudar e não estiver queimado.
+- **Perna Tor:** baixa o **tor expert bundle** portátil (Windows x86_64) do Tor Project em `%LOCALAPPDATA%\autowarp\tor\` na primeira vez (sem instalador), sobe o `tor.exe` com portas locais `SocksPort 9050`, `ControlPort 9051`, `HTTPPort 8080` e usa o proxy HTTP local do Tor como saída (a família OpenCode só honra proxy HTTP). A rotação é `AUTHENTICATE ""` + `SIGNAL NEWNYM` no control port (~1,2 s). Se houver um Tor já rodando (ex.: Tor Browser na porta 9151), usa o control port dele em vez de subir outro.
+- **Perna proxy:** o mesmo proxy próprio da v3 (só se `proxies` não estiver vazio); se um proxy ativo parar de responder, volta ao WARP e recomeça a cascata.
+
+O estado da perna atual aparece em `state.json` (`exit.leg` = `warp`/`clean`/`tor`/`proxy`, `exit.lastEgressIp`), no log e no painel. As tentativas que adiantam a cascata são `warpAttemptsBeforeNext` (alias antigo `warpAttemptsBeforeProxy` continua aceito e tem prioridade o nome novo), `cleanAttemptsBeforeNext` e `torAttemptsBeforeNext`.
+
+### Verificação de atualização (v4)
+
+Uma vez por dia (ou `updateCheckIntervalHours`), o AutoWARP consulta `https://api.github.com/repos/ckfranckk/autowarp/releases/latest` e, se houver release mais nova, **só avisa** no log (`atualização disponível: AutoWARP X.Y.Z ... baixe em ...`) e no `state.json` (`exit.updateVersion`/`exit.updateUrl`). **Nunca atualiza sozinho e nunca baixa nada** — o download é sempre uma ação sua. Para desligar de vez: `"updateCheckEnabled": false` na config ou o check no painel **Configurações…**.
+
+### Observação de uso
+
+Clean endpoint, Tor e proxy mudam apenas o **IP de saída** para continuar uma sessão gratuita já em andamento. Respeite os termos de uso de cada provedor e de cada serviço de rede que você usar (o Tor tem política própria de saída).
+
 ## Teste
 
 ```bash
-node test/selftest.mjs      # daemon CLI (Node) — 55 verificações
-node test/exe-selftest.mjs  # AutoWarp.exe (precisa de dist/AutoWarp.exe) — 30 verificações
+node test/selftest.mjs      # daemon CLI (Node) — 93 verificações
+node test/exe-selftest.mjs  # AutoWarp.exe (precisa de dist/AutoWarp.exe) — 86 verificações
 ```
 
-Os dois sobem um serviço OpenCode falso, um `warp-cli` falso (IPs roteirizados) e um **proxy HTTP real** (túnel CONNECT): continuação só depois do IP novo, insistência até o IP mudar, trava de limite removida, estado gravado, reinício sem duplicar, WARP desligado sendo ligado, WARP em modo proxy sendo posto em modo túnel, limite repetido exigindo nova troca, erro de sobrecarga ignorado, troca para o proxy após tentativas sem progresso (com volta automática ao WARP), estratégia só-proxy sem tocar o WARP, recarga quente da config e o painel **Configurações…** salvando o `config.json` (via reflexão, no exe).
+Os dois sobem um serviço OpenCode falso, um `warp-cli` falso (IPs roteirizados, com `tunnel endpoint`/`rotate-keys`), um **proxy HTTP real** (túnel CONNECT) e um **stub de Tor** (control port + HTTP port, sem rede real): continuação só depois do IP novo, insistência até o IP mudar, trava de limite removida, estado gravado, reinício sem duplicar, WARP desligado sendo ligado, WARP em modo proxy sendo posto em modo túnel, limite repetido exigindo nova troca, erro de sobrecarga ignorado, troca para o proxy após tentativas sem progresso (com volta automática ao WARP), estratégia só-proxy sem tocar o WARP, recarga quente da config, o painel **Configurações…** salvando o `config.json` (via reflexão, no exe) e, na v4, a cascata: clean endpoint trocando o túnel, queda para o Tor via stub, registro do IP queimado em `burned.json`, aviso de atualização no estado e no log (sem atualizar) e o alias `warpAttemptsBeforeNext`.
 
 ## Licença
 

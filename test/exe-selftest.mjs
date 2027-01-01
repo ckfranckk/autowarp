@@ -36,18 +36,65 @@ const stateFile = ${JSON.stringify(path.join(dir, 'warp-state.json'))};
 const args = process.argv.slice(2).filter(a => a !== '--no-ansi');
 const action = args[0];
 const st = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+const save = () => fs.writeFileSync(stateFile, JSON.stringify(st));
 if (action === 'status') { console.log(st.connected ? 'Status update: Connected\\nNetwork: healthy' : 'Status update: Disconnected'); process.exit(0); }
-if (action === 'mode') { st.mode = args[1]; fs.writeFileSync(stateFile, JSON.stringify(st)); process.exit(0); }
-if (action === 'disconnect') { st.connected = false; fs.writeFileSync(stateFile, JSON.stringify(st)); process.exit(0); }
+if (action === 'mode') { st.mode = args[1]; save(); process.exit(0); }
+if (action === 'disconnect') { st.connected = false; save(); process.exit(0); }
+if (action === 'tunnel') {
+  const sub = args[1];
+  if (sub === 'protocol') st.protocol = args[3] || '';
+  else if (sub === 'endpoint') st.endpoint = args[3] || '';
+  else if (sub === 'rotate-keys') {
+    st.keyRotates = (st.keyRotates || 0) + 1;
+    if (st.cleanSequence && st.cleanSequence.length) st.ip = st.cleanSequence[Math.min(st.keyRotates - 1, st.cleanSequence.length - 1)];
+  }
+  save(); process.exit(0);
+}
 if (action === 'connect') {
   st.connected = true; st.connects++;
-  st.ip = st.ipSequence[Math.min(st.connects, st.ipSequence.length - 1)];
-  fs.writeFileSync(stateFile, JSON.stringify(st)); process.exit(0);
+  if (st.endpoint && st.cleanSequence && st.cleanSequence.length) st.ip = st.cleanSequence[Math.min((st.keyRotates || 1) - 1, st.cleanSequence.length - 1)];
+  else st.ip = st.ipSequence[Math.min(st.connects, st.ipSequence.length - 1)];
+  save(); process.exit(0);
 }
 console.error('acao desconhecida: ' + action); process.exit(1);
 `);
   return file;
 }
+
+// Stub de Tor: control port (250 OK; SIGNAL NEWNYM gera circuito novo) + HTTP port
+// (proxy CONNECT respondendo o "trace" com IP de saída próprio, 10.9.9.<circuito>).
+const FAKE_TOR_SRC = `
+const net = require('node:net');
+const args = process.argv.slice(2);
+const getPort = name => { const i = args.indexOf(name); return i >= 0 ? Number(String(args[i + 1]).split(':').pop()) : 0; };
+const controlPort = getPort('--ControlPort');
+const httpPort = getPort('--HTTPPort');
+let circuits = 0;
+net.createServer(sock => {
+  sock.on('data', d => {
+    sock.write('250 OK\\r\\n');
+    if (String(d).includes('SIGNAL NEWNYM')) circuits++;
+  });
+}).listen(controlPort, '127.0.0.1');
+net.createServer(sock => {
+  let buf = '', handshaked = false;
+  sock.on('data', d => {
+    buf += d.toString('latin1');
+    if (!handshaked) {
+      if (!buf.includes('\\r\\n\\r\\n')) return;
+      handshaked = true;
+      sock.write('HTTP/1.1 200 Connection Established\\r\\n\\r\\n');
+      buf = '';
+      return;
+    }
+    if (!buf.includes('\\r\\n\\r\\n')) return;
+    const body = 'ip=10.9.9.' + Math.min(circuits, 250) + '\\nwarp=off\\ncol=BR\\n';
+    sock.end('HTTP/1.1 200 OK\\r\\nContent-Type: text/plain\\r\\nContent-Length: ' + body.length + '\\r\\n\\r\\n' + body);
+  });
+  sock.on('error', () => {});
+}).listen(httpPort, '127.0.0.1');
+setInterval(() => {}, 60000);
+`;
 
 function makeMock(dir, { errorPayload, warpState }) {
   const t0 = Date.now();
@@ -68,6 +115,7 @@ function makeMock(dir, { errorPayload, warpState }) {
     if (url.pathname === '/trace') {
       try { const st = JSON.parse(fs.readFileSync(warpState, 'utf8')); const tunnel = st.connected && st.mode !== 'proxy'; return send(200, `ip=${st.ip}\nwarp=${tunnel ? 'on' : 'off'}\ncol=BR\n`, true); } catch { return send(500, 'erro', true); }
     }
+    if (url.pathname === '/update-rel') return send(200, { tag_name: 'v9.9.9', html_url: 'https://example.com/releases/tag/v9.9.9' });
     if (!authed) return send(401, { error: 'unauthorized' });
     if (url.pathname === '/api/info') return send(200, { version: '2.5.2', pid: process.pid, hostname: 'mock', urls: ['http://127.0.0.1:1'], paths: { tmp: dir }, capabilities: { persistentPty: true } });
     if (url.pathname === '/api/session') return send(200, { data: state.sessions.map(s => ({ ...s, time: { ...s.time, updated: Date.now() - 1000 } })), cursor: null });
@@ -132,10 +180,11 @@ async function stopExe(child) {
 async function runScenario(name, opts) {
   const { errorPayload, expectTrigger, ipSequence, initialConnected = true, initialMode = 'warp', expectConnects = 0, expectFinalIp = '', expectMode = '', cfgExtra = {}, useProxy = false, custom = null } = opts;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'autowarp-exe-'));
+  if (opts.pre) opts.pre(dir);
   const proxy = useProxy ? await makeConnectProxy() : null;
-  const extra = typeof cfgExtra === 'function' ? cfgExtra(proxy ? proxy.url : '') : cfgExtra;
+  const extra = typeof cfgExtra === 'function' ? cfgExtra(proxy ? proxy.url : '', { dir }) : cfgExtra;
   const warpState = path.join(dir, 'warp-state.json');
-  fs.writeFileSync(warpState, JSON.stringify({ connected: initialConnected, mode: initialMode, ip: ipSequence[0], connects: 0, ipSequence }));
+  fs.writeFileSync(warpState, JSON.stringify({ connected: initialConnected, mode: initialMode, ip: ipSequence[0], connects: 0, ipSequence, cleanSequence: opts.cleanSequence || [] }));
   const fakeWarp = makeFakeWarp(dir);
   const mock = await makeMock(dir, { errorPayload, warpState });
   const svcFile = path.join(dir, 'service-teste.json');
@@ -161,7 +210,11 @@ async function runScenario(name, opts) {
     ...extra,
   }));
   const env = { AUTOWARP_STATE_DIR: path.join(dir, 'state'), AUTOWARP_CONFIG: cfgFile };
-  const child = spawnExe(env);
+  // Nunca tocar a rede real: sem override do teste, aponta para uma URL morta local.
+  const extraEnv = opts.daemonEnv ? (typeof opts.daemonEnv === 'function' ? opts.daemonEnv(mock) : opts.daemonEnv)
+    : { AUTOWARP_UPDATE_URL: 'http://127.0.0.1:9/inexistente' };
+  const fullEnv = { ...env, ...extraEnv };
+  const child = spawnExe(fullEnv);
   const stateDir = path.join(dir, 'state');
   try {
     if (expectTrigger) {
@@ -171,7 +224,7 @@ async function runScenario(name, opts) {
       check(name + ': texto da continuação', mock.state.prompts[0]?.text === CONTINUATION);
       const warp = JSON.parse(fs.readFileSync(warpState, 'utf8'));
       check(name + ': IP final esperado', warp.ip === expectFinalIp, `ip=${warp.ip} connects=${warp.connects}`);
-      check(name + ': reconexões do WARP', warp.connects === expectConnects, `connects=${warp.connects}`);
+      if (expectConnects !== null) check(name + ': reconexões do WARP', warp.connects === expectConnects, `connects=${warp.connects}`);
       if (expectMode) check(name + ': modo do WARP virou túnel', warp.mode === expectMode, `mode=${warp.mode}`);
       const limits = JSON.parse(fs.readFileSync(limitsFile, 'utf8'));
       check(name + ': trava de limite do provedor removida', !limits.providers.some(p => p.providerID === 'opencode' && p.until > Date.now()));
@@ -182,11 +235,12 @@ async function runScenario(name, opts) {
       if (custom) await custom({ svcFile, env, mock, proxy, child, stateDir, warpState });
       check(name + ': processo segue vivo (sem janela)', child.exitCode === null);
       await stopExe(child);
-      const child2 = spawnExe(env);
+      const child2 = spawnExe(fullEnv);
       await sleep(3000);
       check(name + ': reinício não duplica a continuação', mock.state.prompts.length === 1, `prompts=${mock.state.prompts.length}`);
       await stopExe(child2);
     } else {
+      if (custom) await custom({ svcFile, env, mock, proxy, child, stateDir, warpState });
       await sleep(2500);
       const warp = JSON.parse(fs.readFileSync(warpState, 'utf8'));
       check(name + ': erro que não é limite não dispara troca', mock.state.prompts.length === 0 && warp.connects === 0, `prompts=${mock.state.prompts.length} connects=${warp.connects}`);
@@ -223,6 +277,95 @@ await runScenario('exe strategy proxy: saída pelo proxy sem tocar o WARP', {
     check('exe proxy: CONNECT do egresso visto pelo proxy', connectHit, 'connects=' + JSON.stringify(proxy.connects));
     const stOk = await waitFor(() => { try { const s = JSON.parse(fs.readFileSync(path.join(stateDir, 'state.json'), 'utf8')); return s.proxy && s.proxy.mode === 'proxy' && s.proxy.url === proxy.url; } catch { return false; } }, 5000);
     check('exe proxy: estado marca saída via proxy', stOk);
+  },
+});
+
+// ---------- v4: cascata WARP → clean endpoint → Tor → proxy ----------
+const readStateFile = (dir) => { try { return JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8')); } catch { return null; } };
+const readLogFile = (dir) => { try { return fs.readFileSync(path.join(dir, 'autowarp.log'), 'utf8'); } catch { return '(sem log)'; } };
+async function freePort() {
+  const net = await import('node:net');
+  return new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.on('error', reject);
+    s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); });
+  });
+}
+
+// v4 A: WARP preso no mesmo IP → perna clean endpoint troca o túnel e resolve.
+await runScenario('exe v4 clean endpoint', {
+  errorPayload: freeLimit, expectTrigger: true,
+  ipSequence: ['10.0.0.1', '10.0.0.1', '10.0.0.1'], cleanSequence: ['10.7.0.5', '10.7.0.6'],
+  expectConnects: null, expectFinalIp: '10.7.0.5',
+  cfgExtra: () => ({ cleanEnabled: true, torEnabled: false, warpAttemptsBeforeNext: 1 }),
+  custom: async ({ stateDir }) => {
+    const seen = await waitFor(() => { const s = readStateFile(stateDir); return s && s.exit && s.exit.leg === 'clean' && s.stats?.continuations >= 1; }, 25000);
+    const st = seen ? readStateFile(stateDir) : null;
+    check('exe v4 clean: estado.exit marca a perna clean', !!st, 'log:\n' + readLogFile(stateDir));
+    check('exe v4 clean: último egresso registrado', st && st.exit.lastEgressIp === '10.7.0.5', JSON.stringify(st && st.exit));
+    check('exe v4 clean: log mostra o endpoint aplicado', readLogFile(stateDir).includes('clean endpoint 162.159.192.1:2408 aplicado'));
+  },
+});
+
+// v4 B: WARP preso e clean sem IP novo → perna Tor (stub local, sem rede real).
+const torPorts = { http: await freePort(), socks: await freePort(), control: await freePort() };
+await runScenario('exe v4 tor (stub)', {
+  errorPayload: freeLimit, expectTrigger: true,
+  ipSequence: ['10.0.0.1', '10.0.0.1', '10.0.0.1'], cleanSequence: ['10.0.0.1'],
+  expectConnects: null, expectFinalIp: '10.0.0.1',
+  pre: dir => fs.writeFileSync(path.join(dir, 'fake-tor.cjs'), FAKE_TOR_SRC),
+  cfgExtra: (_url, { dir }) => ({
+    cleanEnabled: true, torEnabled: true,
+    warpAttemptsBeforeNext: 1, cleanAttemptsBeforeNext: 1,
+    torCli: process.execPath, torArgs: [path.join(dir, 'fake-tor.cjs')],
+    tor: { httpPort: torPorts.http, socksPort: torPorts.socks, controlPort: torPorts.control, dir: '' },
+  }),
+  custom: async ({ stateDir }) => {
+    const seen = await waitFor(() => { const s = readStateFile(stateDir); return s && s.exit && s.exit.leg === 'tor' && s.stats?.continuations >= 1; }, 40000);
+    const st = seen ? readStateFile(stateDir) : null;
+    check('exe v4 tor: estado.exit marca a perna tor', !!st, 'log:\n' + readLogFile(stateDir));
+    check('exe v4 tor: último egresso é o do stub', st && st.exit.lastEgressIp === '10.9.9.1', JSON.stringify(st && st.exit));
+    check('exe v4 tor: log mostra o egresso via Tor', readLogFile(stateDir).includes('egresso via Tor'));
+  },
+});
+
+// v4 C: o IP que bateu no limite vai para burned.json e não volta a ser aceito.
+await runScenario('exe v4 burned', {
+  errorPayload: freeLimit, expectTrigger: true,
+  ipSequence: ['10.0.0.1', '10.0.0.9'], expectConnects: 1, expectFinalIp: '10.0.0.9',
+  cfgExtra: () => ({ cleanEnabled: false, torEnabled: false, burnedTtlMinutes: 90 }),
+  custom: async ({ stateDir }) => {
+    const bf = path.join(stateDir, 'burned.json');
+    const b = await waitFor(() => { try { const j = JSON.parse(fs.readFileSync(bf, 'utf8')); return j['10.0.0.1'] > Date.now() ? j : null; } catch { return null; } }, 15000);
+    check('exe v4 burned: 10.0.0.1 registrado com TTL', !!b, 'log:\n' + readLogFile(stateDir));
+    check('exe v4 burned: IP novo (10.0.0.9) não foi queimado', b && !b['10.0.0.9']);
+  },
+});
+
+// v4 D: verificação de atualização — só avisa (estado + log); nunca atualiza sozinho.
+await runScenario('exe v4 update', {
+  errorPayload: overload, expectTrigger: false,
+  ipSequence: ['10.0.0.1', '10.0.0.2'], expectConnects: 0,
+  cfgExtra: () => ({ updateCheckEnabled: true, updateCheckIntervalHours: 24 }),
+  daemonEnv: mock => ({ AUTOWARP_UPDATE_URL: `http://127.0.0.1:${mock.port}/update-rel` }),
+  custom: async ({ stateDir }) => {
+    const ok = await waitFor(() => { const s = readStateFile(stateDir); return s && s.exit && s.exit.updateVersion === '9.9.9'; }, 15000);
+    check('exe v4 update: versão nova vista no estado (exit.updateVersion)', ok, 'log:\n' + readLogFile(stateDir));
+    check('exe v4 update: aviso registrado no log', readLogFile(stateDir).includes('atualização disponível'));
+    const st = readStateFile(stateDir);
+    check('exe v4 update: URL da release guardada', ((st && st.exit && st.exit.updateUrl) || '').includes('v9.9.9'));
+  },
+});
+
+// v4 E: alias de compatibilidade — warpAttemptsBeforeNext sobrepõe warpAttemptsBeforeProxy.
+await runScenario('exe v4 alias', {
+  errorPayload: freeLimit, expectTrigger: true,
+  ipSequence: ['10.0.0.1', '10.0.0.1', '10.0.0.1'], cleanSequence: ['10.7.0.5'],
+  expectConnects: null, expectFinalIp: '10.7.0.5',
+  cfgExtra: () => ({ cleanEnabled: true, torEnabled: false, warpAttemptsBeforeProxy: 99, warpAttemptsBeforeNext: 1 }),
+  custom: async ({ stateDir }) => {
+    const ok = await waitFor(() => { const s = readStateFile(stateDir); return s && s.exit && s.exit.leg === 'clean' && s.stats?.continuations >= 1; }, 25000);
+    check('exe v4 alias: warpAttemptsBeforeNext=1 venceu o alias antigo (99)', ok, 'log:\n' + readLogFile(stateDir));
   },
 });
 
@@ -265,6 +408,9 @@ async function configFormTest() {
     '  $na.Value = 7',
     '  $nr = $tForm.GetField("_numReturn", $ff).GetValue($form)',
     '  $nr.Value = 30',
+    '  $tForm.GetField("_cbClean", $ff).GetValue($form).Checked = $false',
+    '  $tForm.GetField("_txtEndpoints", $ff).GetValue($form).Text = "188.114.96.2"',
+    '  $tForm.GetField("_numCleanAttempts", $ff).GetValue($form).Value = 3',
     '  $tForm.GetMethod("Save", $ff).Invoke($form, [object[]]@())',
     '  $form.Dispose()',
     '  $saved = Get-Content $cfgPath -Raw | ConvertFrom-Json',
@@ -273,6 +419,12 @@ async function configFormTest() {
     '  Add-Check "form: tentativas salvas" ($saved.warpAttemptsBeforeProxy -eq 7) $saved.warpAttemptsBeforeProxy',
     '  Add-Check "form: retorno salvo" ($saved.proxyReturnMinutes -eq 30) $saved.proxyReturnMinutes',
     '  Add-Check "form: outras chaves preservadas" ($saved.keepMe -eq "valor") $saved.keepMe',
+    '  Add-Check "form: warpAttemptsBeforeNext salvo" ($saved.warpAttemptsBeforeNext -eq 7) $saved.warpAttemptsBeforeNext',
+    '  Add-Check "form: cleanEnabled salvo" ($saved.cleanEnabled -eq $false) $saved.cleanEnabled',
+    '  Add-Check "form: cleanEndpoints com porta padrao" ($saved.cleanEndpoints.Count -eq 1 -and $saved.cleanEndpoints[0] -eq "188.114.96.2:2408") ($saved.cleanEndpoints -join ",")',
+    '  Add-Check "form: torEnabled default preservado" ($saved.torEnabled -eq $true) $saved.torEnabled',
+    '  Add-Check "form: updateCheckEnabled default preservado" ($saved.updateCheckEnabled -eq $true) $saved.updateCheckEnabled',
+    '  Add-Check "form: cleanAttemptsBeforeNext salvo" ($saved.cleanAttemptsBeforeNext -eq 3) $saved.cleanAttemptsBeforeNext',
     '} catch {',
     '  Add-Check "configform: excecao" $false $_.Exception.Message',
     '}',

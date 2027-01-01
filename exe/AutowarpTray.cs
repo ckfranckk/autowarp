@@ -10,12 +10,14 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Net.Cache;
 using System.Net.Http;
 using System.Net.Security;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Authentication;
 using System.Text;
@@ -29,9 +31,9 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("AutoWARP")]
 [assembly: System.Reflection.AssemblyProduct("AutoWARP")]
 [assembly: System.Reflection.AssemblyDescription("Troca o IP do Cloudflare WARP e reenvia a continuação no limite gratuito")]
-[assembly: System.Reflection.AssemblyVersion("3.0.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("3.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("3.0.0")]
+[assembly: System.Reflection.AssemblyVersion("4.0.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("4.0.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("4.0.0")]
 
 namespace AutoWarp
 {
@@ -109,6 +111,22 @@ namespace AutoWarp
         public string[] proxies = new string[0];
         public int warpAttemptsBeforeProxy = 5;
         public int proxyReturnMinutes = 60;
+        // v4: cascata WARP → clean endpoint → Tor → proxy
+        public bool cleanEnabled = true;
+        public bool torEnabled = true;
+        public int warpAttemptsBeforeNext = 5;
+        public int cleanAttemptsBeforeNext = 2;
+        public int torAttemptsBeforeNext = 2;
+        public int burnedTtlMinutes = 0; // 0 = expira no próximo 00:00 UTC
+        public bool updateCheckEnabled = true;
+        public int updateCheckIntervalHours = 24;
+        public string torCli = "";
+        public string[] torArgs = new string[0];
+        public string[] cleanEndpoints = new string[0];
+        public int torHttpPort = 8080;
+        public int torSocksPort = 9050;
+        public int torControlPortNum = 9051;
+        public string torDirCfg = "";
 
         public static AppConfig Load(string file, JavaScriptSerializer js)
         {
@@ -118,6 +136,7 @@ namespace AutoWarp
             {
                 Dictionary<string, object> raw = js.DeserializeObject(File.ReadAllText(file, Encoding.UTF8)) as Dictionary<string, object>;
                 if (raw == null) throw new Exception("o arquivo precisa ser um objeto JSON");
+                bool warpNextSet = false;
                 foreach (KeyValuePair<string, object> kv in raw)
                 {
                     switch (kv.Key.ToLowerInvariant())
@@ -140,8 +159,33 @@ namespace AutoWarp
                         case "patterns": cfg.patterns = Arr(kv.Value, cfg.patterns); break;
                         case "strategy": cfg.strategy = S(kv.Value) ?? cfg.strategy; break;
                         case "proxies": cfg.proxies = Arr(kv.Value, cfg.proxies); break;
-                        case "warpattemptsbeforeproxy": cfg.warpAttemptsBeforeProxy = I(kv.Value, cfg.warpAttemptsBeforeProxy); break;
+                        case "warpattemptsbeforeproxy": if (!warpNextSet) cfg.warpAttemptsBeforeNext = I(kv.Value, cfg.warpAttemptsBeforeNext); break;
+                        case "warpattemptsbeforenext": cfg.warpAttemptsBeforeNext = I(kv.Value, cfg.warpAttemptsBeforeNext); warpNextSet = true; break;
                         case "proxyreturnminutes": cfg.proxyReturnMinutes = I(kv.Value, cfg.proxyReturnMinutes); break;
+                        case "cleanenabled": cfg.cleanEnabled = B(kv.Value, cfg.cleanEnabled); break;
+                        case "torenabled": cfg.torEnabled = B(kv.Value, cfg.torEnabled); break;
+                        case "cleanattemptsbeforenext": cfg.cleanAttemptsBeforeNext = I(kv.Value, cfg.cleanAttemptsBeforeNext); break;
+                        case "torattemptsbeforenext": cfg.torAttemptsBeforeNext = I(kv.Value, cfg.torAttemptsBeforeNext); break;
+                        case "burnedttlminutes": cfg.burnedTtlMinutes = I(kv.Value, cfg.burnedTtlMinutes); break;
+                        case "updatecheckenabled": cfg.updateCheckEnabled = B(kv.Value, cfg.updateCheckEnabled); break;
+                        case "updatecheckintervalhours": cfg.updateCheckIntervalHours = I(kv.Value, cfg.updateCheckIntervalHours); break;
+                        case "torcli": cfg.torCli = S(kv.Value) ?? cfg.torCli; break;
+                        case "torargs": cfg.torArgs = Arr(kv.Value, cfg.torArgs); break;
+                        case "cleanendpoints": cfg.cleanEndpoints = Arr(kv.Value, cfg.cleanEndpoints); break;
+                        case "tordir": cfg.torDirCfg = S(kv.Value) ?? cfg.torDirCfg; break;
+                        case "tor":
+                            {
+                                Dictionary<string, object> t = kv.Value as Dictionary<string, object>;
+                                if (t != null)
+                                {
+                                    object v;
+                                    if (t.TryGetValue("httpPort", out v)) cfg.torHttpPort = I(v, cfg.torHttpPort);
+                                    if (t.TryGetValue("socksPort", out v)) cfg.torSocksPort = I(v, cfg.torSocksPort);
+                                    if (t.TryGetValue("controlPort", out v)) cfg.torControlPortNum = I(v, cfg.torControlPortNum);
+                                    if (t.TryGetValue("dir", out v)) cfg.torDirCfg = S(v) ?? cfg.torDirCfg;
+                                }
+                                break;
+                            }
                     }
                 }
                 if (cfg.strategy != "warp" && cfg.strategy != "proxy" && cfg.strategy != "warp-then-proxy")
@@ -161,8 +205,25 @@ namespace AutoWarp
                     valid.Add(s);
                 }
                 cfg.proxies = valid.ToArray();
-                if (cfg.warpAttemptsBeforeProxy < 1) cfg.warpAttemptsBeforeProxy = 5;
+                if (cfg.warpAttemptsBeforeNext < 1) cfg.warpAttemptsBeforeNext = 5;
+                cfg.warpAttemptsBeforeProxy = cfg.warpAttemptsBeforeNext; // espelho v3 (testes/painel)
                 if (cfg.proxyReturnMinutes < 1) cfg.proxyReturnMinutes = 60;
+                if (cfg.cleanAttemptsBeforeNext < 1) cfg.cleanAttemptsBeforeNext = 1;
+                if (cfg.torAttemptsBeforeNext < 1) cfg.torAttemptsBeforeNext = 1;
+                if (cfg.burnedTtlMinutes < 0) cfg.burnedTtlMinutes = 0;
+                if (cfg.updateCheckIntervalHours < 1) cfg.updateCheckIntervalHours = 24;
+                if (cfg.torHttpPort < 1 || cfg.torHttpPort > 65535) cfg.torHttpPort = 8080;
+                if (cfg.torSocksPort < 1 || cfg.torSocksPort > 65535) cfg.torSocksPort = 9050;
+                if (cfg.torControlPortNum < 1 || cfg.torControlPortNum > 65535) cfg.torControlPortNum = 9051;
+                List<string> eps = new List<string>();
+                foreach (string e in cfg.cleanEndpoints)
+                {
+                    string s = (e ?? "").Trim();
+                    if (s.Length == 0) continue;
+                    if (s.IndexOf(':') < 0) s = s + ":2408";
+                    eps.Add(s);
+                }
+                cfg.cleanEndpoints = eps.ToArray();
             }
             catch (Exception e) { Logger.Write("config inválida em " + file + ": " + e.Message); }
             return cfg;
@@ -257,6 +318,22 @@ namespace AutoWarp
         public long heartbeat;
         public List<StateService> services = new List<StateService>();
         public ProxyState proxy = new ProxyState();
+        public ExitState exit = new ExitState();
+    }
+
+    // v4: cascata de saída (warp → clean → tor → proxy). A perna proxy continua espelhada
+    // em State.proxy (v3) para compatibilidade de testes e do painel.
+    internal sealed class ExitState
+    {
+        public string leg = "warp";
+        public int cleanIdx;
+        public int failStreak;
+        public string lastEgressIp = "";
+        public long lastLimitAt;
+        public long since;
+        public string updateVersion = "";
+        public string updateUrl = "";
+        public long updateCheckedAt;
     }
 
     internal sealed class TraceInfo
@@ -298,7 +375,7 @@ namespace AutoWarp
 
     internal sealed class Engine
     {
-        public const string Version = "3.0.0";
+        public const string Version = "4.0.0";
 
         static readonly string[] LimitPatterns = new string[] {
             @"provider\.free-limit",
@@ -333,6 +410,7 @@ namespace AutoWarp
             _cfg = cfg;
             _state = state;
             if (_state.proxy == null) _state.proxy = new ProxyState();
+            if (_state.exit == null) _state.exit = new ExitState();
             HttpClientHandler handler = new HttpClientHandler();
             handler.UseProxy = false;
             _http = new HttpClient(handler);
@@ -357,7 +435,7 @@ namespace AutoWarp
         }
 
         static long Now() { return (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds; }
-        static string FmtDateTime(long ms) { return ms > 0 ? new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).ToLocalTime().ToString("g", CultureInfo.GetCultureInfo("pt-BR")) : "-"; }
+        static string FmtDateTime(long ms) { return ms > 0 ? new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(ms).ToLocalTime().ToString("g", CultureInfo.GetCultureInfo("pt-BR")) : "-"; }
         static string Truncate(string s, int n) { if (s == null) return ""; return s.Length > n ? s.Substring(0, n) : s; }
         static string ShortTitle(string title, string fallback)
         {
@@ -406,8 +484,23 @@ namespace AutoWarp
             _cfg.patterns = fresh.patterns;
             _cfg.strategy = fresh.strategy;
             _cfg.proxies = fresh.proxies;
-            _cfg.warpAttemptsBeforeProxy = fresh.warpAttemptsBeforeProxy;
             _cfg.proxyReturnMinutes = fresh.proxyReturnMinutes;
+            _cfg.cleanEnabled = fresh.cleanEnabled;
+            _cfg.torEnabled = fresh.torEnabled;
+            _cfg.warpAttemptsBeforeNext = fresh.warpAttemptsBeforeNext;
+            _cfg.warpAttemptsBeforeProxy = fresh.warpAttemptsBeforeProxy;
+            _cfg.cleanAttemptsBeforeNext = fresh.cleanAttemptsBeforeNext;
+            _cfg.torAttemptsBeforeNext = fresh.torAttemptsBeforeNext;
+            _cfg.burnedTtlMinutes = fresh.burnedTtlMinutes;
+            _cfg.updateCheckEnabled = fresh.updateCheckEnabled;
+            _cfg.updateCheckIntervalHours = fresh.updateCheckIntervalHours;
+            _cfg.torCli = fresh.torCli;
+            _cfg.torArgs = fresh.torArgs;
+            _cfg.cleanEndpoints = fresh.cleanEndpoints;
+            _cfg.torHttpPort = fresh.torHttpPort;
+            _cfg.torSocksPort = fresh.torSocksPort;
+            _cfg.torControlPortNum = fresh.torControlPortNum;
+            _cfg.torDirCfg = fresh.torDirCfg;
             _patterns.Clear();
             foreach (string p in LimitPatterns) _patterns.Add(new Regex(p, RegexOptions.IgnoreCase));
             foreach (string p in _cfg.patterns)
@@ -1208,6 +1301,566 @@ namespace AutoWarp
             {
                 Logger.Write("nenhum limite há " + (idleMs / 60000) + "min; voltando ao WARP");
                 await SwitchToWarp("proxy", t).ConfigureAwait(false);
+                ExitState x = Ex();
+                x.leg = "warp"; x.failStreak = 0;
+            }
+        }
+
+        // ---------- v4: pipeline de saída (WARP → clean endpoint → Tor → proxy) ----------
+        ExitState Ex()
+        {
+            if (_state.exit == null) _state.exit = new ExitState();
+            return _state.exit;
+        }
+
+        static string LegName(string leg)
+        {
+            if (leg == "warp") return "WARP";
+            if (leg == "clean") return "clean endpoint";
+            if (leg == "tor") return "Tor";
+            if (leg == "proxy") return "proxy";
+            return leg;
+        }
+
+        int LegThreshold(string leg)
+        {
+            if (leg == "warp") return _cfg.warpAttemptsBeforeNext;
+            if (leg == "clean") return _cfg.cleanAttemptsBeforeNext;
+            if (leg == "tor") return _cfg.torAttemptsBeforeNext;
+            return int.MaxValue;
+        }
+
+        List<string> LegChain()
+        {
+            if (_cfg.strategy == "proxy") return _cfg.proxies.Length > 0 ? new List<string>(new string[] { "proxy" }) : new List<string>(new string[] { "warp" });
+            if (_cfg.strategy == "warp") return new List<string>(new string[] { "warp" });
+            List<string> legs = new List<string>();
+            legs.Add("warp");
+            if (_cfg.cleanEnabled) legs.Add("clean");
+            if (_cfg.torEnabled) legs.Add("tor");
+            if (_cfg.proxies.Length > 0) legs.Add("proxy");
+            return legs;
+        }
+
+        // Espelho de compatibilidade: state.proxy sempre descreve a perna proxy (v3).
+        ExitState SyncExitLeg()
+        {
+            ExitState x = Ex();
+            ProxyState p = Px();
+            if (p.mode == "proxy" && p.url.Length > 0) { if (x.leg != "proxy") { x.leg = "proxy"; x.failStreak = 0; } }
+            else if (x.leg == "proxy") { x.leg = "warp"; x.failStreak = 0; }
+            if (x.leg != "proxy") { p.mode = "warp"; p.url = ""; }
+            return x;
+        }
+
+        bool AdvanceLeg(string tag)
+        {
+            ExitState x = Ex();
+            List<string> chain = LegChain();
+            int idx = chain.IndexOf(x.leg);
+            if (idx < 0 || idx + 1 >= chain.Count) return false;
+            string next = chain[idx + 1];
+            Logger.Write(tag + ": avançando para " + LegName(next) + " após " + x.failStreak + " tentativa(s) sem progresso em " + LegName(x.leg));
+            x.leg = next;
+            x.failStreak = 0;
+            x.since = Now();
+            if (next == "clean") x.cleanIdx = 0;
+            return true;
+        }
+
+        // ---------- v4: IP queimado ----------
+        static string BurnedFile { get { return Path.Combine(Paths.StateDir, "burned.json"); } }
+
+        Dictionary<string, long> BurnedLoad()
+        {
+            try
+            {
+                Dictionary<string, object> j = _js.DeserializeObject(File.ReadAllText(BurnedFile, Encoding.UTF8)) as Dictionary<string, object>;
+                if (j != null)
+                {
+                    Dictionary<string, long> map = new Dictionary<string, long>();
+                    foreach (KeyValuePair<string, object> kv in j) map[kv.Key] = ToLong(kv.Value);
+                    return map;
+                }
+            }
+            catch { }
+            return new Dictionary<string, long>();
+        }
+
+        void BurnedSave(Dictionary<string, long> map)
+        {
+            try
+            {
+                Directory.CreateDirectory(Paths.StateDir);
+                Dictionary<string, object> d = new Dictionary<string, object>();
+                foreach (KeyValuePair<string, long> kv in map) d[kv.Key] = kv.Value;
+                string tmp = BurnedFile + "." + Process.GetCurrentProcess().Id + ".tmp";
+                File.WriteAllText(tmp, _js.Serialize(d), Paths.Utf8NoBom);
+                try { File.Replace(tmp, BurnedFile, null, true); }
+                catch (Exception) { File.Copy(tmp, BurnedFile, true); try { File.Delete(tmp); } catch { } }
+            }
+            catch (Exception e) { Logger.Write("aviso: não gravei burned.json: " + e.Message); }
+        }
+
+        long BurnedTtlMs()
+        {
+            if (_cfg.burnedTtlMinutes <= 0)
+            {
+                DateTime now = DateTime.UtcNow;
+                DateTime next = new DateTime(now.Year, now.Month, now.Day, 0, 0, 0, DateTimeKind.Utc).AddDays(1);
+                return (long)(next - now).TotalMilliseconds;
+            }
+            return _cfg.burnedTtlMinutes * 60000L;
+        }
+
+        bool IsBurned(string ip)
+        {
+            if (string.IsNullOrEmpty(ip)) return false;
+            long exp;
+            return BurnedLoad().TryGetValue(ip, out exp) && exp > Now();
+        }
+
+        void RecordBurned(string ip, string reason)
+        {
+            if (string.IsNullOrEmpty(ip)) return;
+            Dictionary<string, long> map = BurnedLoad();
+            List<string> stale = new List<string>();
+            foreach (KeyValuePair<string, long> kv in map) if (!(kv.Value > Now())) stale.Add(kv.Key);
+            foreach (string k in stale) map.Remove(k);
+            long exp = Now() + BurnedTtlMs();
+            map[ip] = exp;
+            BurnedSave(map);
+            Logger.Write("IP de saída queimado registrado (" + reason + "): " + ip + " (expira " + FmtDateTime(exp) + ")");
+        }
+
+        // ---------- v4: Tor portátil ----------
+        // Baixa o tor expert bundle (Windows x86_64) da Tor Project, extrai .tar.gz sem
+        // ferramentas externas (GzipStream + parser tar próprio) e gira o IP via NEWNYM.
+        static readonly string TorVersionsUrl = "https://aus1.torproject.org/torbrowser/update_3/release/downloads.json";
+        const string TorFallbackVersion = "14.0.7";
+        Process _torProc;
+
+        static string TorDistUrl(string v) { return "https://dist.torproject.org/torbrowser/" + v + "/tor-expert-bundle-windows-x86_64-" + v + ".tar.gz"; }
+        static string TorMirrorUrl(string v) { return "https://archive.org/download/tor-expert-bundle-" + v + "/tor-expert-bundle-windows-x86_64-" + v + ".tar.gz"; }
+
+        string TorDir()
+        {
+            return _cfg.torDirCfg.Length > 0 ? _cfg.torDirCfg : Path.Combine(Paths.LocalAppData, "autowarp", "tor");
+        }
+
+        string TorExePath()
+        {
+            return _cfg.torCli.Length > 0 ? _cfg.torCli : Path.Combine(TorDir(), "tor", "tor.exe");
+        }
+
+        string TorHttpProxy() { return "http://127.0.0.1:" + _cfg.torHttpPort; }
+
+        async Task<byte[]> FetchBuffer(string url, int timeoutMs, CancellationToken t)
+        {
+            using (CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(t))
+            {
+                cts.CancelAfter(timeoutMs);
+                using (HttpResponseMessage res = await _http.GetAsync(url, HttpCompletionOption.ResponseContentRead, cts.Token).ConfigureAwait(false))
+                {
+                    if (!res.IsSuccessStatusCode) throw new Exception("HTTP " + (int)res.StatusCode + " em " + url);
+                    return await res.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+                }
+            }
+        }
+
+        // Parser tar POSIX mínimo (header de 512 bytes; type '0'/'\0' = arquivo, '5' = pasta).
+        static List<string> ExtractTarGz(byte[] gz, string destDir)
+        {
+            List<string> created = new List<string>();
+            using (MemoryStream ms = new MemoryStream(gz))
+            using (System.IO.Compression.GZipStream gzip = new System.IO.Compression.GZipStream(ms, CompressionMode.Decompress))
+            using (MemoryStream tar = new MemoryStream())
+            {
+                gzip.CopyTo(tar);
+                byte[] data = tar.ToArray();
+                int off = 0;
+                while (off + 512 <= data.Length)
+                {
+                    bool allZero = true;
+                    for (int i = 0; i < 512; i++) { if (data[off + i] != 0) { allZero = false; break; } }
+                    if (allZero) break;
+                    string name = Encoding.UTF8.GetString(data, off, 100);
+                    int z = name.IndexOf('\0'); if (z >= 0) name = name.Substring(0, z);
+                    long size = 0;
+                    string sizeStr = Encoding.UTF8.GetString(data, off + 124, 12).Trim('\0', ' ');
+                    if (sizeStr.Length > 0) { try { size = Convert.ToInt64(sizeStr, 8); } catch { size = 0; } }
+                    char type = (char)data[off + 156];
+                    string prefix = Encoding.UTF8.GetString(data, off + 345, 155);
+                    int pz = prefix.IndexOf('\0'); if (pz >= 0) prefix = prefix.Substring(0, pz);
+                    string rel = (prefix.Length > 0 ? prefix + "/" : "") + name;
+                    int dataStart = off + 512;
+                    off = dataStart + (int)Math.Ceiling(size / 512.0) * 512;
+                    if (rel.Length == 0 || rel.Contains("..") || Path.IsPathRooted(rel)) continue;
+                    string outPath = Path.Combine(destDir, rel.Replace('/', Path.DirectorySeparatorChar));
+                    if (type == '5') { Directory.CreateDirectory(outPath); continue; }
+                    if (type == '0' || type == '\0' || type == (char)0)
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(outPath));
+                        byte[] content = new byte[size];
+                        Array.Copy(data, dataStart, content, 0, size);
+                        File.WriteAllBytes(outPath, content);
+                        created.Add(outPath);
+                    }
+                }
+            }
+            return created;
+        }
+
+        async Task<string> EnsureTorBinary(CancellationToken t)
+        {
+            string exe = TorExePath();
+            if (File.Exists(exe)) return exe;
+            if (_cfg.torCli.Length > 0) throw new Exception("torCli configurado não existe: " + exe);
+            string dir = TorDir();
+            string version = TorFallbackVersion;
+            try
+            {
+                byte[] meta = await FetchBuffer(TorVersionsUrl, 20000, t).ConfigureAwait(false);
+                Dictionary<string, object> j = _js.DeserializeObject(Encoding.UTF8.GetString(meta)) as Dictionary<string, object>;
+                if (j != null) { string v = AsString(Get(j, "version")); if (!string.IsNullOrEmpty(v)) version = v; }
+            }
+            catch (Exception e)
+            {
+                if (t.IsCancellationRequested) throw new OperationCanceledException(t);
+                Logger.Write("aviso: não li a versão atual do Tor (" + e.Message + "); usando " + version);
+            }
+            string[] urls = new string[] { TorDistUrl(version), TorMirrorUrl(version), TorDistUrl(TorFallbackVersion) };
+            foreach (string url in urls)
+            {
+                try
+                {
+                    Logger.Write("baixando Tor portátil: " + url);
+                    byte[] gzBuf = await FetchBuffer(url, 120000, t).ConfigureAwait(false);
+                    List<string> files = ExtractTarGz(gzBuf, dir);
+                    string exeCreated = null;
+                    foreach (string f in files) { if (string.Equals(Path.GetFileName(f), "tor.exe", StringComparison.OrdinalIgnoreCase)) { exeCreated = f; break; } }
+                    if (exeCreated == null) throw new Exception("arquivo tor.exe não veio no pacote");
+                    Logger.Write("Tor portátil instalado em " + Path.GetDirectoryName(exeCreated));
+                    return exeCreated;
+                }
+                catch (Exception e)
+                {
+                    if (t.IsCancellationRequested) throw new OperationCanceledException(t);
+                    Logger.Write("aviso: download do Tor falhou (" + e.Message + "); tento o próximo espelho");
+                }
+            }
+            throw new Exception("não consegui baixar o Tor portátil (nenhum espelho respondeu)");
+        }
+
+        bool PortOpen(int port)
+        {
+            try
+            {
+                using (System.Net.Sockets.TcpClient c = new System.Net.Sockets.TcpClient())
+                {
+                    IAsyncResult r = c.BeginConnect("127.0.0.1", port, null, null);
+                    if (!r.AsyncWaitHandle.WaitOne(800)) return false;
+                    c.EndConnect(r);
+                    return true;
+                }
+            }
+            catch { return false; }
+        }
+
+        // Dá preferência a um Tor já rodando (Tor Browser usa 9151); senão, spawn do portável.
+        async Task<int> GetTorControlPort(CancellationToken t)
+        {
+            if (PortOpen(_cfg.torControlPortNum)) return _cfg.torControlPortNum;
+            if (PortOpen(9151)) return 9151;
+            string exe = await EnsureTorBinary(t).ConfigureAwait(false);
+            string dir = TorDir();
+            string dataDir = Path.Combine(dir, "data");
+            Directory.CreateDirectory(dataDir);
+            string logFile = Path.Combine(dir, "tor.log");
+            try { if (_torProc != null) { try { _torProc.Kill(); } catch { } _torProc.Dispose(); _torProc = null; } } catch { }
+            List<string> args = new List<string>();
+            if (_cfg.torArgs != null) foreach (string a in _cfg.torArgs) args.Add(QuoteArg(a));
+            args.Add(QuoteArg("--SocksPort")); args.Add(QuoteArg("127.0.0.1:" + _cfg.torSocksPort));
+            args.Add(QuoteArg("--ControlPort")); args.Add(QuoteArg("127.0.0.1:" + _cfg.torControlPortNum));
+            args.Add(QuoteArg("--HTTPPort")); args.Add(QuoteArg("127.0.0.1:" + _cfg.torHttpPort));
+            args.Add(QuoteArg("--CookieAuthentication")); args.Add(QuoteArg("0"));
+            args.Add(QuoteArg("--DataDirectory")); args.Add(QuoteArg(dataDir));
+            args.Add(QuoteArg("--Log")); args.Add(QuoteArg("notice file " + logFile));
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = exe;
+            psi.Arguments = string.Join(" ", args.ToArray());
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            _torProc = Process.Start(psi);
+            long deadline = Now() + 20000;
+            while (Now() < deadline)
+            {
+                if (t.IsCancellationRequested) throw new OperationCanceledException(t);
+                try { _torProc.Refresh(); if (_torProc.HasExited) throw new Exception("tor saiu logo após iniciar (veja " + logFile + ")"); }
+                catch (Exception) { throw; }
+                if (PortOpen(_cfg.torControlPortNum)) return _cfg.torControlPortNum;
+                await SleepInt(400, t).ConfigureAwait(false);
+            }
+            throw new Exception("o control port do Tor não abriu a tempo (" + logFile + ")");
+        }
+
+        // Uma conversa por conexão: manda o comando e espera a linha final 250/5xx.
+        void TorControlRound(int port, string cmd, int timeoutMs)
+        {
+            using (System.Net.Sockets.TcpClient sock = new System.Net.Sockets.TcpClient())
+            {
+                IAsyncResult r = sock.BeginConnect("127.0.0.1", port, null, null);
+                if (!r.AsyncWaitHandle.WaitOne(3000)) throw new Exception("control port do Tor não abriu conexão");
+                sock.EndConnect(r);
+                using (NetworkStream s = sock.GetStream())
+                {
+                    byte[] cmdBytes = Encoding.ASCII.GetBytes(cmd + "\r\n");
+                    s.Write(cmdBytes, 0, cmdBytes.Length);
+                    StringBuilder buf = new StringBuilder();
+                    long deadline = Now() + timeoutMs;
+                    byte[] rb = new byte[4096];
+                    while (Now() < deadline)
+                    {
+                        if (!s.DataAvailable) { System.Threading.Thread.Sleep(40); continue; }
+                        int n = s.Read(rb, 0, rb.Length);
+                        if (n <= 0) break;
+                        buf.Append(Encoding.UTF8.GetString(rb, 0, n));
+                        string text = buf.ToString();
+                        string[] parts = text.Split(new string[] { "\r\n" }, StringSplitOptions.RemoveEmptyEntries);
+                        string last = parts.Length > 0 ? parts[parts.Length - 1] : "";
+                        if (last.Length < 4 || !char.IsDigit(last[0]) || !char.IsDigit(last[1]) || !char.IsDigit(last[2]) || (last[3] != ' ' && last[3] != '-')) continue;
+                        if (!last.StartsWith("250")) throw new Exception("control port respondeu " + last);
+                        return;
+                    }
+                    throw new Exception("tempo esgotado no control port do Tor");
+                }
+            }
+        }
+
+        // Rotação de circuito: AUTHENTICATE "" → SIGNAL NEWNYM (~1,2 s até o circuito novo).
+        async Task TorSignalNewnym(CancellationToken t)
+        {
+            int port = await GetTorControlPort(t).ConfigureAwait(false);
+            TorControlRound(port, "AUTHENTICATE \"\"", 6000);
+            TorControlRound(port, "SIGNAL NEWNYM", 6000);
+            await SleepInt(1200, t).ConfigureAwait(false);
+        }
+
+        // ---------- v4: pernas da cascata ----------
+        // Perna WARP: rotação clássica (reusa troca recente dentro do cooldown) rejeitando IP queimado.
+        async Task<string> LegEgressWarp(string tag, CancellationToken t)
+        {
+            if (_lastRotationAt != 0 && Now() - _lastRotationAt < _cfg.rotateCooldownMs && !IsBurned(_lastRotationIp))
+            {
+                Logger.Write(tag + ": usando o IP novo recém-trocado (" + _lastRotationIp + ")");
+                return _lastRotationIp;
+            }
+            RotateResult r = await RotateWarp(t).ConfigureAwait(false);
+            if (IsBurned(r.IP)) throw new Exception("o WARP reconectou mas caiu no IP queimado " + r.IP);
+            _lastRotationAt = Now();
+            _lastRotationIp = r.IP;
+            _state.stats.rotations++;
+            Px().failStreak = 0;
+            Logger.Write(tag + ": WARP reconectado com IP novo " + r.IP + " (" + r.Attempts + " reconexão(ões) até mudar)");
+            return r.IP;
+        }
+
+        static readonly string[] CleanEndpointsDefault = new string[] {
+            "162.159.192.1:2408", "162.159.192.2:2408", "162.159.192.3:2408", "162.159.192.4:2408", "162.159.192.5:2408",
+            "162.159.193.1:2408", "162.159.193.2:2408", "162.159.193.5:2408", "162.159.193.9:2408", "162.159.193.10:2408",
+            "162.159.195.1:2408", "162.159.195.2:2408", "162.159.195.3:2408", "162.159.195.4:2408", "162.159.195.5:2408",
+            "188.114.96.1:2408", "188.114.96.2:2408", "188.114.96.3:2408",
+            "188.114.97.1:2408", "188.114.97.2:2408", "188.114.97.3:2408",
+            "188.114.98.1:2408", "188.114.98.2:2408", "188.114.98.3:2408",
+            "188.114.99.1:2408", "188.114.99.2:2408", "188.114.99.3:2408",
+        };
+
+        // Perna clean endpoint: troca o endpoint do túnel WARP e valida pelo IP de saída
+        // (mudou e não está queimado = limpa). Sem teste de latência (nada confiável no Windows).
+        async Task<string> LegEgressClean(string tag, CancellationToken t)
+        {
+            ExitState x = Ex();
+            string[] list = _cfg.cleanEndpoints.Length > 0 ? _cfg.cleanEndpoints : CleanEndpointsDefault;
+            string ep = list[x.cleanIdx % list.Length];
+            WarpRun(t, 15000, "tunnel", "protocol", "set", "WireGuard");
+            WarpRun(t, 15000, "tunnel", "endpoint", "set", ep);
+            WarpRun(t, 15000, "tunnel", "rotate-keys");
+            WarpRun(t, 15000, "connect");
+            await WaitWarp(t, true, 45000).ConfigureAwait(false);
+            TraceInfo e = null;
+            for (int i = 0; i < 5; i++)
+            {
+                if (t.IsCancellationRequested) throw new OperationCanceledException(t);
+                try { TraceInfo te = await TraceEgress(t, 8000).ConfigureAwait(false); if (te.Warp) { e = te; break; } }
+                catch (Exception) { if (t.IsCancellationRequested) throw new OperationCanceledException(t); }
+                await SleepInt(800, t).ConfigureAwait(false);
+            }
+            if (e == null || !e.Warp) throw new Exception("tráfego não saiu pelo túnel WARP com o endpoint " + ep);
+            if (e.IP == x.lastEgressIp) throw new Exception("endpoint " + ep + " devolveu o mesmo IP (" + e.IP + ")");
+            if (IsBurned(e.IP)) throw new Exception("endpoint " + ep + " caiu no IP queimado " + e.IP);
+            x.cleanIdx = (x.cleanIdx + 1) % list.Length;
+            _state.stats.rotations++;
+            Logger.Write(tag + ": clean endpoint " + ep + " aplicado; IP de saída novo " + e.IP);
+            return e.IP;
+        }
+
+        // Perna Tor: tor rodando + egresso via HTTP local (a família OpenCode só honra proxy HTTP);
+        // rotação = SIGNAL NEWNYM rejeitando IP queimado.
+        async Task<string> LegEgressTor(string tag, CancellationToken t)
+        {
+            string proxyUrl = TorHttpProxy();
+            await TorSignalNewnym(t).ConfigureAwait(false);
+            TraceInfo e;
+            try { e = await ProbeProxyEgress(proxyUrl, 15000, t).ConfigureAwait(false); }
+            catch (OperationCanceledException) { if (t.IsCancellationRequested) throw new OperationCanceledException(t); throw; }
+            catch (Exception err) { throw new Exception("egresso pelo Tor (" + proxyUrl + ") sem resposta: " + err.Message); }
+            if (IsBurned(e.IP)) throw new Exception("o Tor devolveu o IP queimado " + e.IP);
+            _state.stats.rotations++;
+            Logger.Write(tag + ": egresso via Tor (" + proxyUrl + "; IP de saída " + e.IP + ")");
+            return e.IP;
+        }
+
+        // Garante um egresso aceitável para a perna atual, avançando na cascata quando ela falha.
+        async Task<string> AcquireEgress(string tag, CancellationToken t)
+        {
+            ExitState x = SyncExitLeg();
+            List<string> chain = LegChain();
+            if (!chain.Contains(x.leg)) { x.leg = chain[0]; x.failStreak = 0; }
+            for (;;)
+            {
+                if (t.IsCancellationRequested) throw new OperationCanceledException(t);
+                // tentativas sem progresso já contadas (limite recorrente) adiantam a perna
+                while (x.failStreak >= LegThreshold(x.leg) && AdvanceLeg(tag)) { }
+                string leg = x.leg;
+                try
+                {
+                    if (leg == "proxy")
+                    {
+                        ProxyState p = Px();
+                        bool already = p.mode == "proxy" && p.url.Length > 0;
+                        if (!already)
+                        {
+                            bool ok = await SwitchToProxy(tag, t).ConfigureAwait(false);
+                            if (!ok) throw new Exception("nenhum proxy disponível");
+                        }
+                        TraceInfo e;
+                        try { e = await ProbeProxyEgress(p.url, 10000, t).ConfigureAwait(false); }
+                        catch (Exception err)
+                        {
+                            if (already)
+                            {
+                                Logger.Write(tag + ": proxy ativo ficou sem resposta (" + err.Message + "); voltando ao WARP");
+                                await SwitchToWarp(tag, t).ConfigureAwait(false);
+                                x.leg = "warp"; x.failStreak = 0;
+                                continue;
+                            }
+                            throw;
+                        }
+                        x.lastEgressIp = e.IP;
+                        x.failStreak = 0;
+                        Logger.Write(tag + ": usando egresso do proxy " + p.url + " (IP " + e.IP + ")");
+                        return e.IP;
+                    }
+                    string ip = leg == "warp" ? await LegEgressWarp(tag, t).ConfigureAwait(false)
+                        : leg == "clean" ? await LegEgressClean(tag, t).ConfigureAwait(false)
+                        : await LegEgressTor(tag, t).ConfigureAwait(false);
+                    x.lastEgressIp = ip;
+                    x.failStreak = 0;
+                    return ip;
+                }
+                catch (OperationCanceledException) { if (t.IsCancellationRequested) throw new OperationCanceledException(t); throw; }
+                catch (Exception e)
+                {
+                    x.failStreak++;
+                    x.lastLimitAt = Now();
+                    _state.stats.failures++;
+                    Logger.Write(tag + ": perna " + LegName(leg) + " sem progresso (" + x.failStreak + "): " + e.Message);
+                    if (leg == "proxy" && x.failStreak >= _cfg.warpAttemptsBeforeNext)
+                    {
+                        Logger.Write(tag + ": proxy segue sem resposta; voltando ao WARP e recomeçando a cascata");
+                        await SwitchToWarp(tag, t).ConfigureAwait(false);
+                        x.leg = "warp"; x.failStreak = 0;
+                        continue;
+                    }
+                    if (x.failStreak >= LegThreshold(leg))
+                    {
+                        if (AdvanceLeg(tag)) continue;
+                        Logger.Write(tag + ": " + LegName(leg) + " é a última perna da cascata; continuando nela");
+                    }
+                    await SleepInt(_cfg.rotateFailWaitMs, t).ConfigureAwait(false);
+                }
+            }
+        }
+
+        // Chamado quando um limite volta: registra o IP atual como queimado e conta tentativa.
+        ExitState NoteLimitRecurrence(string tag)
+        {
+            ExitState x = SyncExitLeg();
+            x.failStreak++;
+            x.lastLimitAt = Now();
+            if (x.lastEgressIp.Length > 0) RecordBurned(x.lastEgressIp, "limite recorrente neste IP");
+            return x;
+        }
+
+        // ---------- v4: verificação de atualização (só avisa; nunca atualiza sozinho) ----------
+        static int CmpSemver(string a, string b)
+        {
+            string[] pa = Regex.Replace(a ?? "", "^v", "", RegexOptions.IgnoreCase).Split(new char[] { '.', '-', '+' });
+            string[] pb = Regex.Replace(b ?? "", "^v", "", RegexOptions.IgnoreCase).Split(new char[] { '.', '-', '+' });
+            for (int i = 0; i < 3; i++)
+            {
+                int na = 0, nb = 0;
+                if (i < pa.Length) int.TryParse(pa[i], out na);
+                if (i < pb.Length) int.TryParse(pb[i], out nb);
+                if (na != nb) return na < nb ? -1 : 1;
+            }
+            return 0;
+        }
+
+        async Task<KeyValuePair<string, string>> CheckForUpdate(CancellationToken t)
+        {
+            string url = Environment.GetEnvironmentVariable("AUTOWARP_UPDATE_URL");
+            if (string.IsNullOrEmpty(url)) url = "https://api.github.com/repos/ckfranckk/autowarp/releases/latest";
+            using (CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(t))
+            {
+                cts.CancelAfter(10000);
+                using (HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Get, url))
+                {
+                    req.Headers.UserAgent.ParseAdd("autowarp/" + Version);
+                    req.Headers.Accept.ParseAdd("application/vnd.github+json");
+                    using (HttpResponseMessage res = await _http.SendAsync(req, HttpCompletionOption.ResponseContentRead, cts.Token).ConfigureAwait(false))
+                    {
+                        if (!res.IsSuccessStatusCode) throw new Exception("HTTP " + (int)res.StatusCode);
+                        string text = await res.Content.ReadAsStringAsync().ConfigureAwait(false);
+                        Dictionary<string, object> j = _js.DeserializeObject(text) as Dictionary<string, object>;
+                        string tag = j != null ? (AsString(Get(j, "tag_name")) ?? AsString(Get(j, "name")) ?? "") : "";
+                        string html = j != null ? (AsString(Get(j, "html_url")) ?? "") : "";
+                        return new KeyValuePair<string, string>(Regex.Replace(tag, "^v", "", RegexOptions.IgnoreCase), html);
+                    }
+                }
+            }
+        }
+
+        System.Threading.Timer _updateTimer;
+
+        async Task UpdateCheckRound(CancellationToken t)
+        {
+            if (!_cfg.updateCheckEnabled) return;
+            try
+            {
+                KeyValuePair<string, string> rel = await CheckForUpdate(t).ConfigureAwait(false);
+                ExitState x = Ex();
+                x.updateVersion = rel.Key;
+                x.updateUrl = rel.Value;
+                x.updateCheckedAt = Now();
+                if (rel.Key.Length > 0 && CmpSemver(rel.Key, Version) > 0)
+                    Logger.Write("atualização disponível: AutoWARP " + rel.Key + " (esta é " + Version + "); baixe em " + rel.Value + " — a atualização nunca é automática");
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception e)
+            {
+                if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("AUTOWARP_UPDATE_URL")))
+                    Logger.Write("aviso: verificação de atualização falhou: " + e.Message);
             }
         }
 
@@ -1492,96 +2145,35 @@ namespace AutoWarp
                     long wait = Math.Min(60000L, 2000L * (long)Math.Pow(2, Math.Min(streak, 5)));
                     Logger.Write(tag + ": limite voltou (" + streak + " continuação(ões) anteriores); aguardando " + (wait / 1000) + "s");
                     await SleepInt(wait, t).ConfigureAwait(false);
-                    // limite recorrente após continuação = tentativa sem progresso
-                    ProxyState p = Px();
-                    p.failStreak++;
-                    p.lastLimitAt = Now();
-                    if (ShouldSwitchToProxy()) await SwitchToProxy(tag, t).ConfigureAwait(false);
+                    if (t.IsCancellationRequested) return;
+                    // limite recorrente após continuação = IP queimado + tentativa sem progresso
+                    NoteLimitRecurrence(tag);
                 }
                 if (t.IsCancellationRequested) return;
-                Px().lastLimitAt = Now();
+                Ex().lastLimitAt = Now();
 
-                string ip = "";
-                ProxyState px = Px();
-                if (px.mode == "proxy" && px.url.Length > 0)
+                // 3.1) o IP que bateu no limite fica marcado como queimado (só egresso WARP;
+                // o IP direto/proxy não é recurso da cascata)
+                if (_cfg.strategy != "proxy")
                 {
                     try
                     {
-                        TraceInfo e = await ProbeProxyEgress(px.url, 10000, t).ConfigureAwait(false);
-                        ip = e.IP;
-                        Logger.Write(tag + ": usando egresso do proxy " + px.url + " (IP " + ip + ")");
+                        TraceInfo cur = await TraceEgress(t, 8000).ConfigureAwait(false);
+                        if (cur.Warp && cur.IP.Length > 0)
+                        {
+                            Ex().lastEgressIp = cur.IP;
+                            RecordBurned(cur.IP, "limite detectado neste IP");
+                        }
                     }
                     catch (OperationCanceledException) { if (t.IsCancellationRequested) return; throw; }
-                    catch (Exception e)
-                    {
-                        Logger.Write(tag + ": proxy ativo ficou sem resposta (" + e.Message + "); tentando voltar ao WARP");
-                        await SwitchToWarp(tag, t).ConfigureAwait(false);
-                    }
+                    catch (Exception) { }
                 }
-                if (ip.Length == 0)
-                {
-                    if (_cfg.strategy == "proxy" && _cfg.proxies.Length > 0 && px.mode != "proxy")
-                    {
-                        await SwitchToProxy(tag, t).ConfigureAwait(false);
-                        if (px.mode == "proxy" && px.url.Length > 0)
-                        {
-                            try { ip = (await ProbeProxyEgress(px.url, 10000, t).ConfigureAwait(false)).IP; } catch (Exception) { ip = ""; }
-                            if (ip.Length > 0) Logger.Write(tag + ": usando egresso do proxy " + px.url + " (IP " + ip + ")");
-                        }
-                    }
-                    if (ip.Length == 0)
-                    {
-                    if (_lastRotationAt != 0 && Now() - _lastRotationAt < _cfg.rotateCooldownMs)
-                    {
-                        ip = _lastRotationIp;
-                        Logger.Write(tag + ": usando o IP novo recém-trocado (" + ip + ")");
-                    }
-                    else
-                    {
-                        bool rotationNotified = false;
-                        bool failureNotified = false;
-                        for (;;)
-                        {
-                            if (t.IsCancellationRequested) return;
-                            if (!rotationNotified)
-                            {
-                                rotationNotified = true;
-                                RaiseNotify("Rotacionando IP...", ShortTitle(ev.Title, ev.SessionId), "working");
-                            }
-                            try
-                            {
-                                RotateResult r = await RotateWarp(t).ConfigureAwait(false);
-                                ip = r.IP;
-                                _lastRotationAt = Now();
-                                _lastRotationIp = ip;
-                                _state.stats.rotations++;
-                                Px().failStreak = 0;
-                                Logger.Write(tag + ": WARP reconectado com IP novo " + ip + " (" + r.Attempts + " reconexão(ões) até mudar)");
-                                RaiseNotify("IP rotacionado", "Novo IP: " + ip, "ok");
-                                break;
-                            }
-                            catch (OperationCanceledException) { if (t.IsCancellationRequested) return; throw; }
-                            catch (Exception e)
-                            {
-                                _state.stats.failures++;
-                                ProxyState p = Px();
-                                p.failStreak++;
-                                Logger.Write(tag + ": troca de IP falhou (" + p.failStreak + " sem progresso): " + e.Message + "; tento de novo em " + (_cfg.rotateFailWaitMs / 1000) + "s");
-                                if (ShouldSwitchToProxy())
-                                {
-                                    if (await SwitchToProxy(tag, t).ConfigureAwait(false)) continue;
-                                }
-                                if (!failureNotified)
-                                {
-                                    failureNotified = true;
-                                    RaiseNotify("Falha ao rotacionar IP", Truncate(e.Message, 90), "err");
-                                }
-                                await SleepInt(_cfg.rotateFailWaitMs, t).ConfigureAwait(false);
-                            }
-                        }
-                    }
-                    }
-                }
+
+                // 4) egresso novo: cascata v4 (WARP → clean endpoint → Tor → proxy)
+                RaiseNotify("Rotacionando IP...", ShortTitle(ev.Title, ev.SessionId), "working");
+                string ip = await AcquireEgress(tag, t).ConfigureAwait(false);
+                if (t.IsCancellationRequested) return;
+                RaiseNotify("IP rotacionado", "Novo IP: " + ip, "ok");
                 if (t.IsCancellationRequested) return;
 
                 object[] after;
@@ -1654,6 +2246,17 @@ namespace AutoWarp
             Logger.Write("AutoWARP " + Version + " iniciado (pid " + Process.GetCurrentProcess().Id + ")");
             if (_state.proxy != null && _state.proxy.mode == "proxy" && _state.proxy.url.Length > 0)
                 Logger.Write("proxy ativo do ciclo anterior: " + _state.proxy.url);
+            SyncExitLeg();
+            if (_cfg.updateCheckEnabled && _updateTimer == null)
+            {
+                int hours = Math.Max(1, _cfg.updateCheckIntervalHours);
+                CancellationToken tCaptured = t;
+                TimerCallback tick = delegate
+                {
+                    try { UpdateCheckRound(tCaptured).Wait(15000); } catch { }
+                };
+                _updateTimer = new System.Threading.Timer(tick, null, 0, hours * 3600000L);
+            }
             try
             {
                 while (!t.IsCancellationRequested)
@@ -1666,7 +2269,7 @@ namespace AutoWarp
                         cfgMtime = mt;
                         string prevStrategy = _cfg.strategy;
                         ReloadConfig();
-                        Logger.Write("config recarregada (strategy=" + _cfg.strategy + ", proxies=" + _cfg.proxies.Length + ", tentativas=" + _cfg.warpAttemptsBeforeProxy + ", retorno=" + _cfg.proxyReturnMinutes + "min)");
+                        Logger.Write("config recarregada (strategy=" + _cfg.strategy + ", proxies=" + _cfg.proxies.Length + ", tentativas=" + _cfg.warpAttemptsBeforeNext + ", retorno=" + _cfg.proxyReturnMinutes + "min, clean=" + (_cfg.cleanEnabled ? "on" : "off") + ", tor=" + (_cfg.torEnabled ? "on" : "off") + ")");
                         ProxyState p = Px();
                         if (p.mode == "proxy" && (_cfg.strategy == "warp" || (_cfg.strategy == "warp-then-proxy" && _cfg.proxies.Length == 0)))
                         {
@@ -1681,6 +2284,7 @@ namespace AutoWarp
 
                     try { await ProxyHousekeeping(t).ConfigureAwait(false); }
                     catch (Exception e) { if (t.IsCancellationRequested) throw new OperationCanceledException(t); Logger.Write("aviso: housekeeping do proxy falhou: " + e.Message); }
+                    SyncExitLeg();
 
                     long now = Now();
                     if (now - lastDiscover > _cfg.discoveryTtlMs)

@@ -7,11 +7,12 @@ import path from 'node:path';
 import os from 'node:os';
 import net from 'node:net';
 import tls from 'node:tls';
+import zlib from 'node:zlib';
 import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const SCRIPT = fileURLToPath(import.meta.url);
-const VERSION = '3.0.0';
+const VERSION = '4.0.0';
 const HOME = os.homedir();
 const APPDATA = process.env.APPDATA || path.join(HOME, 'AppData', 'Roaming');
 const LOCALAPPDATA = process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local');
@@ -24,6 +25,7 @@ const LOG_FILE = path.join(STATE_DIR, 'autowarp.log');
 const PID_FILE = path.join(STATE_DIR, 'daemon.pid');
 const STOP_FILE = path.join(STATE_DIR, 'stop.flag');
 const CONFIG_FILE = process.env.AUTOWARP_CONFIG || path.join(STATE_DIR, 'config.json');
+const BURNED_FILE = path.join(STATE_DIR, 'burned.json');
 
 const DEFAULTS = {
   // 'auto' varre os locais conhecidos; 'listed' usa só serviceFiles (testes / uso restrito)
@@ -51,6 +53,19 @@ const DEFAULTS = {
   proxies: [],               // ex.: ['http://usuario:senha@host:porta'] (http/https; socks5 não é verificado)
   warpAttemptsBeforeProxy: 5, // tentativas sem progresso (troca falha ou limite recorrente) antes do proxy
   proxyReturnMinutes: 60,     // sem limites por tanto tempo → volta ao WARP
+  // v4: cascata WARP → clean endpoint → Tor → proxy (sem pool; o proxy segue opcional).
+  cleanEnabled: true,        // perna "clean endpoint": troca o endpoint do túnel WARP (barato, família WARP)
+  torEnabled: true,          // perna Tor: baixa o tor expert bundle portátil e rotaciona via NEWNYM
+  tor: { httpPort: 8080, socksPort: 9050, controlPort: 9051, dir: '' },
+  torCli: '',                // vazio = portável em %LOCALAPPDATA%\autowarp\tor\tor\tor.exe (override p/ testes)
+  torArgs: [],               // prefixo de argumentos do torCli (testes: [caminho-do-stub])
+  cleanEndpoints: [],        // vazio = lista embutida de 27 endpoints (162.159.x / 188.114.x :2408)
+  warpAttemptsBeforeNext: 5, // tentativas sem progresso na perna WARP antes do clean endpoint
+  cleanAttemptsBeforeNext: 2, // tentativas na perna clean antes do Tor
+  torAttemptsBeforeNext: 2,  // tentativas na perna Tor antes do proxy (se houver)
+  burnedTtlMinutes: 0,       // 0 = IP queimado expira no próximo 00:00 UTC; >0 = minutos
+  updateCheckEnabled: true,  // confere release nova no GitHub (só avisa; nunca atualiza sozinho)
+  updateCheckIntervalHours: 24,
 };
 
 // Textos reais de limite (opencode zen free) + travões de espera do SpikerCode.
@@ -82,8 +97,29 @@ function loadConfig() {
   }
   if (!Array.isArray(cfg.proxies)) cfg.proxies = cfg.proxies ? [String(cfg.proxies)] : [];
   cfg.proxies = cfg.proxies.map(parseProxyUrl).filter(Boolean);
-  if (typeof cfg.warpAttemptsBeforeProxy !== 'number' || !(cfg.warpAttemptsBeforeProxy >= 1)) cfg.warpAttemptsBeforeProxy = DEFAULTS.warpAttemptsBeforeProxy;
+  // alias v3 → v4: warpAttemptsBeforeNext substitui warpAttemptsBeforeProxy (mantido por compat)
+  const warpN = user.warpAttemptsBeforeNext !== undefined ? user.warpAttemptsBeforeNext
+    : user.warpAttemptsBeforeProxy !== undefined ? user.warpAttemptsBeforeProxy
+    : DEFAULTS.warpAttemptsBeforeNext;
+  if (typeof warpN !== 'number' || !(warpN >= 1)) cfg.warpAttemptsBeforeNext = DEFAULTS.warpAttemptsBeforeNext;
+  else cfg.warpAttemptsBeforeNext = warpN;
+  cfg.warpAttemptsBeforeProxy = cfg.warpAttemptsBeforeNext;
   if (typeof cfg.proxyReturnMinutes !== 'number' || !(cfg.proxyReturnMinutes > 0)) cfg.proxyReturnMinutes = DEFAULTS.proxyReturnMinutes;
+  for (const [key, def] of [['cleanAttemptsBeforeNext', DEFAULTS.cleanAttemptsBeforeNext], ['torAttemptsBeforeNext', DEFAULTS.torAttemptsBeforeNext]]) {
+    if (typeof cfg[key] !== 'number' || !(cfg[key] >= 1)) cfg[key] = def;
+  }
+  if (typeof cfg.burnedTtlMinutes !== 'number' || !(cfg.burnedTtlMinutes >= 0)) cfg.burnedTtlMinutes = DEFAULTS.burnedTtlMinutes;
+  if (typeof cfg.updateCheckIntervalHours !== 'number' || !(cfg.updateCheckIntervalHours >= 0)) cfg.updateCheckIntervalHours = DEFAULTS.updateCheckIntervalHours;
+  if (cfg.cleanEnabled === undefined) cfg.cleanEnabled = DEFAULTS.cleanEnabled;
+  if (cfg.torEnabled === undefined) cfg.torEnabled = DEFAULTS.torEnabled;
+  if (!cfg.tor || typeof cfg.tor !== 'object') cfg.tor = { ...DEFAULTS.tor };
+  for (const p of ['httpPort', 'socksPort', 'controlPort']) {
+    if (!(Number.isInteger(cfg.tor[p]) && cfg.tor[p] > 0 && cfg.tor[p] < 65536)) cfg.tor[p] = DEFAULTS.tor[p];
+  }
+  if (typeof cfg.tor.dir !== 'string') cfg.tor.dir = '';
+  if (!Array.isArray(cfg.cleanEndpoints)) cfg.cleanEndpoints = cfg.cleanEndpoints ? [String(cfg.cleanEndpoints)] : [];
+  cfg.cleanEndpoints = cfg.cleanEndpoints.map(s => String(s).trim()).filter(Boolean);
+  if (!Array.isArray(cfg.torArgs)) cfg.torArgs = cfg.torArgs ? [String(cfg.torArgs)] : [];
   cfg.patterns = [...LIMIT_PATTERNS, ...userPatterns.map(p => p instanceof RegExp ? p : new RegExp(String(p), 'i'))];
   return cfg;
 }
@@ -622,7 +658,419 @@ async function proxyHousekeeping(cfg, state) {
   if (idleMs > cfg.proxyReturnMinutes * 60000) {
     log(`nenhum limite há ${Math.round(idleMs / 60000)}min; voltando ao WARP`);
     await switchToWarp(cfg, state, 'proxy');
+    const x = exitState(state);
+    x.leg = 'warp'; x.failStreak = 0;
   }
+}
+
+// ---------- v4: IP queimado ----------
+// IP de saída que já bateu no limite gratuito: fica registrado até expirar (00:00 UTC por
+// padrão, quando a cota gratuita renova) para não insistir nele nas trocas seguintes.
+function burnedLoad() {
+  try {
+    const j = JSON.parse(fs.readFileSync(BURNED_FILE, 'utf8'));
+    if (j && typeof j === 'object' && !Array.isArray(j)) return j;
+  } catch {}
+  return {};
+}
+function burnedSave(map) {
+  try {
+    ensureStateDir();
+    const tmp = BURNED_FILE + '.' + process.pid + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(map, null, 2));
+    fs.renameSync(tmp, BURNED_FILE);
+  } catch (e) { log('aviso: não gravei burned.json: ' + e.message); }
+}
+function burnedTtlMs(cfg) {
+  const m = Number(cfg.burnedTtlMinutes);
+  if (!Number.isFinite(m) || m <= 0) {
+    const now = new Date();
+    const next = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1));
+    return next.getTime() - now.getTime();
+  }
+  return m * 60000;
+}
+export function isBurned(cfg, ip) {
+  if (!ip) return false;
+  const exp = burnedLoad()[ip];
+  return typeof exp === 'number' && exp > Date.now();
+}
+function recordBurned(cfg, ip, reason) {
+  if (!ip) return;
+  const map = burnedLoad();
+  for (const k of Object.keys(map)) if (!(map[k] > Date.now())) delete map[k];
+  map[ip] = Date.now() + burnedTtlMs(cfg);
+  burnedSave(map);
+  log(`IP de saída queimado registrado (${reason}): ${ip} (expira ${new Date(map[ip]).toLocaleString('pt-BR')})`);
+}
+
+// ---------- v4: Tor portátil ----------
+// Baixa o tor expert bundle (Windows x86_64) da Tor Project, extrai .tar.gz sem ferramentas
+// externas (zlib + parser tar próprio) e gira o IP via SIGNAL NEWNYM no control port.
+const TOR_META = {
+  versionsUrl: 'https://aus1.torproject.org/torbrowser/update_3/release/downloads.json',
+  distUrl: v => `https://dist.torproject.org/torbrowser/${v}/tor-expert-bundle-windows-x86_64-${v}.tar.gz`,
+  mirrorUrl: v => `https://archive.org/download/tor-expert-bundle-${v}/tor-expert-bundle-windows-x86_64-${v}.tar.gz`,
+  fallbackVersion: '14.0.7',
+};
+
+function torDir(cfg) { return cfg.tor.dir || path.join(LOCALAPPDATA, 'autowarp', 'tor'); }
+function torExePath(cfg) { return cfg.torCli || path.join(torDir(cfg), 'tor', 'tor.exe'); }
+
+async function fetchBuffer(url, timeoutMs = 60000) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs), headers: { 'user-agent': 'autowarp/' + VERSION } });
+  if (!res.ok) throw new Error('HTTP ' + res.status + ' em ' + url);
+  return Buffer.from(await res.arrayBuffer());
+}
+
+// Parser tar POSIX mínimo (header de 512 bytes; type '0'/'\0' = arquivo, '5' = pasta).
+export function extractTarGz(buf, destDir) {
+  const tar = zlib.gunzipSync(buf);
+  let off = 0;
+  const created = [];
+  while (off + 512 <= tar.length) {
+    const header = tar.subarray(off, off + 512);
+    if (header.every(b => b === 0)) break;
+    const name = header.subarray(0, 100).toString('utf8').replace(/\0.*$/, '');
+    const size = parseInt(header.subarray(124, 136).toString('utf8').replace(/[\0 ]/g, ''), 8) || 0;
+    const type = String.fromCharCode(header[156] || 48);
+    const prefix = header.subarray(345, 500).toString('utf8').replace(/\0.*$/, '');
+    const rel = (prefix ? prefix + '/' : '') + name;
+    const dataStart = off + 512;
+    off = dataStart + Math.ceil(size / 512) * 512;
+    if (!rel || rel.includes('..') || path.isAbsolute(rel)) continue;
+    const out = path.join(destDir, rel.replace(/\//g, path.sep));
+    if (type === '5') { fs.mkdirSync(out, { recursive: true }); continue; }
+    if (type === '0' || type === '\0' || type === '') {
+      fs.mkdirSync(path.dirname(out), { recursive: true });
+      fs.writeFileSync(out, Buffer.from(tar.subarray(dataStart, dataStart + size)));
+      created.push(out);
+    }
+  }
+  return created;
+}
+
+async function ensureTorBinary(cfg) {
+  const exe = torExePath(cfg);
+  if (fs.existsSync(exe)) return exe;
+  if (cfg.torCli) throw new Error('torCli configurado não existe: ' + exe);
+  const dir = torDir(cfg);
+  let version = TOR_META.fallbackVersion;
+  try { version = JSON.parse(await (await fetch(TOR_META.versionsUrl, { signal: AbortSignal.timeout(20000) })).text()).version || version; }
+  catch (e) { log('aviso: não li a versão atual do Tor (' + e.message + '); usando ' + version); }
+  const urls = [TOR_META.distUrl(version), TOR_META.mirrorUrl(version), TOR_META.distUrl(TOR_META.fallbackVersion)];
+  for (const url of urls) {
+    try {
+      log('baixando Tor portátil: ' + url);
+      const gz = await fetchBuffer(url, 120000);
+      const files = extractTarGz(gz, dir);
+      const exeCreated = files.find(f => path.basename(f).toLowerCase() === 'tor.exe');
+      if (!exeCreated) throw new Error('arquivo tor.exe não veio no pacote');
+      log('Tor portátil instalado em ' + path.dirname(exeCreated));
+      return exeCreated;
+    } catch (e) { log('aviso: download do Tor falhou (' + e.message + '); tento o próximo espelho'); }
+  }
+  throw new Error('não consegui baixar o Tor portátil (nenhum espelho respondeu)');
+}
+
+function portOpen(port) {
+  return new Promise(resolve => {
+    const s = net.connect({ host: '127.0.0.1', port });
+    s.setTimeout(800, () => { s.destroy(); resolve(false); });
+    s.on('connect', () => { s.destroy(); resolve(true); });
+    s.on('error', () => resolve(false));
+  });
+}
+
+let torProc = null;
+
+// Dá preferência a um Tor já rodando (Tor Browser usa 9150/9151); senão, spawn do portável.
+async function torControlPort(cfg) {
+  if (await portOpen(cfg.tor.controlPort)) return cfg.tor.controlPort;
+  if (await portOpen(9151)) return 9151; // Tor Browser aberto
+  const exe = await ensureTorBinary(cfg);
+  const dir = torDir(cfg);
+  const dataDir = path.join(dir, 'data');
+  fs.mkdirSync(dataDir, { recursive: true });
+  const logFile = path.join(dir, 'tor.log');
+  try { torProc?.kill(); } catch {}
+  torProc = spawn(exe, [
+    ...(cfg.torArgs || []),
+    '--SocksPort', '127.0.0.1:' + cfg.tor.socksPort,
+    '--ControlPort', '127.0.0.1:' + cfg.tor.controlPort,
+    '--HTTPPort', '127.0.0.1:' + cfg.tor.httpPort,
+    '--CookieAuthentication', '0',
+    '--DataDirectory', dataDir,
+    '--Log', 'notice file ' + logFile,
+  ], { windowsHide: true, stdio: 'ignore', detached: false });
+  torProc.on('exit', () => { torProc = null; });
+  const deadline = Date.now() + 20000;
+  while (Date.now() < deadline) {
+    if (torProc === null) throw new Error('tor saiu logo após iniciar (veja ' + logFile + ')');
+    if (await portOpen(cfg.tor.controlPort)) return cfg.tor.controlPort;
+    await sleep(400);
+  }
+  throw new Error('o control port do Tor não abriu a tempo (' + logFile + ')');
+}
+
+// Uma conversa por conexão: manda o comando e espera a linha final 250/5xx.
+function torControlRound(port, cmd, timeoutMs = 6000) {
+  return new Promise((resolve, reject) => {
+    const sock = net.connect({ host: '127.0.0.1', port }, () => sock.write(cmd + '\r\n'));
+    let buf = '';
+    const fail = e => { try { sock.destroy(); } catch {} reject(e); };
+    const timer = setTimeout(() => fail(new Error('tempo esgotado no control port do Tor')), timeoutMs);
+    sock.on('error', e => { clearTimeout(timer); fail(e); });
+    sock.on('data', d => {
+      buf += d.toString('utf8');
+      const lines = buf.split('\r\n').filter(Boolean);
+      const last = lines[lines.length - 1] || '';
+      if (!/^\d{3}[ -]/.test(last)) return; // resposta incompleta (linha intermediária usa '-')
+      clearTimeout(timer);
+      sock.destroy();
+      if (last.startsWith('250')) resolve(lines);
+      else fail(new Error('control port respondeu ' + last));
+    });
+  });
+}
+
+// Rotação de circuito: AUTHENTICATE "" → SIGNAL NEWNYM (espera ~1,2 s para o circuito novo).
+export async function torSignalNewnym(cfg) {
+  const port = await torControlPort(cfg);
+  await torControlRound(port, 'AUTHENTICATE ""');
+  await torControlRound(port, 'SIGNAL NEWNYM');
+  await sleep(1200);
+}
+
+// Proxy HTTP local do Tor (a família OpenCode só honra proxy HTTP(S), não SOCKS5).
+function torHttpProxy(cfg) { return 'http://127.0.0.1:' + cfg.tor.httpPort; }
+
+// ---------- v4: pipeline de saída ----------
+// state.exit = { leg: 'warp'|'clean'|'tor'|'proxy', cleanIdx, failStreak, lastEgressIp,
+//                lastLimitAt, since }. A perna proxy continua usando state.proxy (v3).
+function exitState(state) {
+  if (!state.exit || typeof state.exit !== 'object') state.exit = {};
+  const d = { leg: 'warp', cleanIdx: 0, failStreak: 0, lastEgressIp: '', lastLimitAt: 0, since: 0 };
+  for (const k of Object.keys(d)) if (!(k in state.exit)) state.exit[k] = d[k];
+  return state.exit;
+}
+
+const LEG_NAMES = { warp: 'WARP', clean: 'clean endpoint', tor: 'Tor', proxy: 'proxy' };
+function legThreshold(cfg, leg) {
+  if (leg === 'warp') return cfg.warpAttemptsBeforeNext;
+  if (leg === 'clean') return cfg.cleanAttemptsBeforeNext;
+  if (leg === 'tor') return cfg.torAttemptsBeforeNext;
+  return Number.MAX_SAFE_INTEGER;
+}
+
+function legChain(cfg) {
+  if (cfg.strategy === 'proxy') return cfg.proxies.length ? ['proxy'] : ['warp'];
+  if (cfg.strategy === 'warp') return ['warp'];
+  const legs = ['warp'];
+  if (cfg.cleanEnabled) legs.push('clean');
+  if (cfg.torEnabled) legs.push('tor');
+  if (cfg.proxies.length) legs.push('proxy');
+  return legs;
+}
+
+// Espelhos de compatibilidade: state.proxy sempre descreve a perna proxy (testes v3 + status).
+function syncExitLeg(state) {
+  const x = exitState(state);
+  const p = proxyState(state);
+  if (p.mode === 'proxy' && p.url) { if (x.leg !== 'proxy') { x.leg = 'proxy'; x.failStreak = 0; } }
+  else if (x.leg === 'proxy') { x.leg = 'warp'; x.failStreak = 0; }
+  if (x.leg !== 'proxy') { p.mode = 'warp'; p.url = ''; }
+  return x;
+}
+
+function advanceLeg(cfg, state, tag) {
+  const x = exitState(state);
+  const chain = legChain(cfg);
+  const idx = chain.indexOf(x.leg);
+  const next = chain[idx + 1];
+  if (!next) return false;
+  log(`${tag}: avançando para ${LEG_NAMES[next]} após ${x.failStreak} tentativa(s) sem progresso em ${LEG_NAMES[x.leg]}`);
+  x.leg = next;
+  x.failStreak = 0;
+  x.since = Date.now();
+  if (next === 'clean') x.cleanIdx = 0;
+  return true;
+}
+
+// Perna WARP: rotação clássica (reusa troca recente dentro do cooldown) rejeitando IP queimado.
+async function legEgressWarp(cfg, state, tag) {
+  if (lastRotation && Date.now() - lastRotation.at < cfg.rotateCooldownMs && !isBurned(cfg, lastRotation.ip)) {
+    log(`${tag}: usando o IP novo recém-trocado (${lastRotation.ip})`);
+    return lastRotation.ip;
+  }
+  const r = await rotateWarp(cfg);
+  const ip = r.ip;
+  if (isBurned(cfg, ip)) throw new Error(`o WARP reconectou mas caiu no IP queimado ${ip}`);
+  lastRotation = { at: Date.now(), ip };
+  state.stats.rotations = (state.stats.rotations || 0) + 1;
+  proxyState(state).failStreak = 0;
+  log(`${tag}: WARP reconectado com IP novo ${ip} (${r.attempts} reconexão(ões) até mudar)`);
+  return ip;
+}
+
+// Perna clean endpoint: troca o endpoint do túnel WARP e valida pelo IP de saída (mudou e
+// não está queimado = limpa). Sem teste de latência (nada confiável no Windows travado).
+export const CLEAN_ENDPOINTS_DEFAULT = [
+  '162.159.192.1:2408', '162.159.192.2:2408', '162.159.192.3:2408', '162.159.192.4:2408', '162.159.192.5:2408',
+  '162.159.193.1:2408', '162.159.193.2:2408', '162.159.193.5:2408', '162.159.193.9:2408', '162.159.193.10:2408',
+  '162.159.195.1:2408', '162.159.195.2:2408', '162.159.195.3:2408', '162.159.195.4:2408', '162.159.195.5:2408',
+  '188.114.96.1:2408', '188.114.96.2:2408', '188.114.96.3:2408',
+  '188.114.97.1:2408', '188.114.97.2:2408', '188.114.97.3:2408',
+  '188.114.98.1:2408', '188.114.98.2:2408', '188.114.98.3:2408',
+  '188.114.99.1:2408', '188.114.99.2:2408', '188.114.99.3:2408',
+];
+
+async function legEgressClean(cfg, state, tag) {
+  const x = exitState(state);
+  const list = cfg.cleanEndpoints.length ? cfg.cleanEndpoints : CLEAN_ENDPOINTS_DEFAULT;
+  const ep = list[x.cleanIdx % list.length];
+  await warpRun(cfg, ['tunnel', 'protocol', 'set', 'WireGuard']);
+  await warpRun(cfg, ['tunnel', 'endpoint', 'set', ep]);
+  await warpRun(cfg, ['tunnel', 'rotate-keys']);
+  await warpRun(cfg, ['connect']);
+  await waitWarp(cfg, true, 45000);
+  let e = null;
+  for (let i = 0; i < 5; i++) {
+    try { e = await traceEgress(cfg); if (e.warp) break; e = null; } catch {}
+    await interruptibleSleep(800);
+  }
+  if (!e || !e.warp) throw new Error('tráfego não saiu pelo túnel WARP com o endpoint ' + ep);
+  if (e.ip === x.lastEgressIp) throw new Error(`endpoint ${ep} devolveu o mesmo IP (${e.ip})`);
+  if (isBurned(cfg, e.ip)) throw new Error(`endpoint ${ep} caiu no IP queimado ${e.ip}`);
+  x.cleanIdx = (x.cleanIdx + 1) % list.length;
+  state.stats.rotations = (state.stats.rotations || 0) + 1;
+  log(`${tag}: clean endpoint ${ep} aplicado; IP de saída novo ${e.ip}`);
+  return e.ip;
+}
+
+// Perna Tor: tor rodando + egresso via HTTP local 8080; rotação = NEWNYM rejeitando IP queimado.
+async function legEgressTor(cfg, state, tag) {
+  const proxyUrl = torHttpProxy(cfg);
+  await torSignalNewnym(cfg); // circuito fresco
+  let e;
+  try { e = await probeProxyEgress(proxyUrl, cfg.ipProbeUrl); }
+  catch (err) { throw new Error('egresso pelo Tor (' + proxyUrl + ') sem resposta: ' + err.message); }
+  if (isBurned(cfg, e.ip)) throw new Error(`o Tor devolveu o IP queimado ${e.ip}`);
+  state.stats.rotations = (state.stats.rotations || 0) + 1;
+  log(`${tag}: egresso via Tor (${proxyUrl}; IP de saída ${e.ip})`);
+  return e.ip;
+}
+
+// Garante um egresso aceitável para a perna atual, avançando na cascata quando ela falha.
+async function acquireEgress(cfg, state, tag) {
+  const x = syncExitLeg(state);
+  const chain = legChain(cfg);
+  if (!chain.includes(x.leg)) { x.leg = chain[0]; x.failStreak = 0; }
+  for (;;) {
+    if (stopRequested()) throw new Error('parado');
+    // tentativas sem progresso já contadas (limite recorrente) podem adiantar a perna
+    while (x.failStreak >= legThreshold(cfg, x.leg) && advanceLeg(cfg, state, tag)) {}
+    const leg = x.leg;
+    try {
+      if (leg === 'proxy') {
+        const p = proxyState(state);
+        const already = p.mode === 'proxy' && !!p.url;
+        if (!already) {
+          const ok = await switchToProxy(cfg, state, tag);
+          if (!ok) throw new Error('nenhum proxy disponível');
+        }
+        let e;
+        try { e = await probeProxyEgress(p.url, cfg.ipProbeUrl); }
+        catch (err) {
+          if (already) {
+            log(`${tag}: proxy ativo ficou sem resposta (${err.message}); voltando ao WARP`);
+            await switchToWarp(cfg, state, tag);
+            x.leg = 'warp'; x.failStreak = 0;
+            continue;
+          }
+          throw err;
+        }
+        x.lastEgressIp = e.ip;
+        x.failStreak = 0;
+        log(`${tag}: usando egresso do proxy ${p.url} (IP ${e.ip})`);
+        return e.ip;
+      }
+      const ip = leg === 'warp' ? await legEgressWarp(cfg, state, tag)
+        : leg === 'clean' ? await legEgressClean(cfg, state, tag)
+        : await legEgressTor(cfg, state, tag);
+      x.lastEgressIp = ip;
+      x.failStreak = 0;
+      return ip;
+    } catch (e) {
+      x.failStreak++;
+      x.lastLimitAt = Date.now();
+      state.stats.failures = (state.stats.failures || 0) + 1;
+      log(`${tag}: perna ${LEG_NAMES[leg]} sem progresso (${x.failStreak}): ${e.message}`);
+      if (leg === 'proxy' && x.failStreak >= cfg.warpAttemptsBeforeNext) {
+        log(`${tag}: proxy segue sem resposta; voltando ao WARP e recomeçando a cascata`);
+        await switchToWarp(cfg, state, tag);
+        x.leg = 'warp'; x.failStreak = 0;
+        continue;
+      }
+      if (x.failStreak >= legThreshold(cfg, leg)) {
+        if (advanceLeg(cfg, state, tag)) continue;
+        log(`${tag}: ${LEG_NAMES[leg]} é a última perna da cascata; continuando nela`);
+      }
+      await interruptibleSleep(cfg.rotateFailWaitMs);
+    }
+  }
+}
+
+// Chamado quando um limite volta: registra o IP atual como queimado e conta tentativa sem progresso.
+function noteLimitRecurrence(cfg, state, tag) {
+  const x = syncExitLeg(state);
+  x.failStreak++;
+  x.lastLimitAt = Date.now();
+  const ip = x.lastEgressIp;
+  if (ip) recordBurned(cfg, ip, 'limite recorrente neste IP');
+  return x;
+}
+
+// ---------- v4: verificação de atualização ----------
+// Confere a última release no GitHub e só avisa (log/status). Nunca atualiza sozinho.
+function cmpSemver(a, b) {
+  const pa = String(a || '').replace(/^v/i, '').split(/[.\-+]/).map(x => parseInt(x, 10) || 0);
+  const pb = String(b || '').replace(/^v/i, '').split(/[.\-+]/).map(x => parseInt(x, 10) || 0);
+  for (let i = 0; i < 3; i++) { const d = (pa[i] || 0) - (pb[i] || 0); if (d) return d < 0 ? -1 : 1; }
+  return 0;
+}
+
+async function checkForUpdate() {
+  const url = process.env.AUTOWARP_UPDATE_URL || 'https://api.github.com/repos/ckfranckk/autowarp/releases/latest';
+  const res = await fetch(url, { signal: AbortSignal.timeout(10000), headers: { 'user-agent': 'autowarp/' + VERSION, accept: 'application/vnd.github+json' } });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const j = await res.json();
+  return { version: String(j.tag_name || j.name || '').replace(/^v/i, ''), url: j.html_url || '' };
+}
+
+let updateCheckedAt = 0;
+async function updateCheckRound(cfg, state) {
+  if (cfg.updateCheckEnabled === false) return;
+  try {
+    const rel = await checkForUpdate();
+    updateCheckedAt = Date.now();
+    const x = exitState(state);
+    x.updateVersion = rel.version; x.updateUrl = rel.url; x.updateCheckedAt = updateCheckedAt;
+    if (rel.version && cmpSemver(rel.version, VERSION) > 0) {
+      log(`atualização disponível: AutoWARP ${rel.version} (esta é ${VERSION}); baixe em ${rel.url} — a atualização nunca é automática`);
+    }
+  } catch (e) {
+    if (process.env.AUTOWARP_UPDATE_URL) log('aviso: verificação de atualização falhou: ' + e.message);
+  }
+}
+
+function scheduleUpdateChecks(cfg, state) {
+  if (cfg.updateCheckEnabled === false) return;
+  const hours = cfg.updateCheckIntervalHours > 0 ? cfg.updateCheckIntervalHours : 24;
+  const tick = () => { updateCheckRound(cfg, state).catch(() => {}); };
+  tick();
+  const t = setInterval(tick, Math.max(1, hours) * 3600000);
+  if (t.unref) t.unref();
 }
 
 
@@ -732,62 +1180,25 @@ async function handleEvent(cfg, state, ev) {
       log(`${tag}: limite voltou (${streak} continuação(ões) anteriores); aguardando ${Math.round(wait / 1000)}s`);
       await interruptibleSleep(wait);
       if (stopRequested()) return;
-      // limite recorrente após continuação = tentativa sem progresso
-      const p = proxyState(state);
-      p.failStreak++;
-      p.lastLimitAt = Date.now();
-      if (shouldSwitchToProxy(cfg, state)) await switchToProxy(cfg, state, tag);
+      // limite recorrente após continuação = IP queimado + tentativa sem progresso
+      noteLimitRecurrence(cfg, state, tag);
     }
-    proxyState(state).lastLimitAt = Date.now();
+    exitState(state).lastLimitAt = Date.now();
 
-    // 4) egresso novo: WARP (padrão) ou proxy ativo (v3)
-    let ip = '';
-    const pxy = proxyState(state);
-    if (pxy.mode === 'proxy' && pxy.url) {
+    // 3.1) o IP que bateu no limite agora fica marcado como queimado (só egresso WARP;
+    // o IP direto/proxy não é recurso da cascata)
+    if (cfg.strategy !== 'proxy') {
       try {
-        const e = await probeProxyEgress(pxy.url, cfg.ipProbeUrl);
-        ip = e.ip;
-        log(`${tag}: usando egresso do proxy ${pxy.url} (IP ${ip})`);
-      } catch (e) {
-        log(`${tag}: proxy ativo ficou sem resposta (${e.message}); tentando voltar ao WARP`);
-        await switchToWarp(cfg, state, tag);
-      }
-    }
-    if (!ip) {
-      if (cfg.strategy === 'proxy' && cfg.proxies.length && pxy.mode !== 'proxy') {
-        await switchToProxy(cfg, state, tag);
-        if (pxy.mode === 'proxy' && pxy.url) {
-          try { ip = (await probeProxyEgress(pxy.url, cfg.ipProbeUrl)).ip; } catch { ip = ''; }
-          if (ip) log(`${tag}: usando egresso do proxy ${pxy.url} (IP ${ip})`);
+        const cur = await traceEgress(cfg);
+        if (cur.warp && cur.ip) {
+          exitState(state).lastEgressIp = cur.ip;
+          recordBurned(cfg, cur.ip, 'limite detectado neste IP');
         }
-      }
-      if (!ip) {
-      if (lastRotation && Date.now() - lastRotation.at < cfg.rotateCooldownMs) {
-        ip = lastRotation.ip;
-        log(`${tag}: usando o IP novo recém-trocado (${ip})`);
-      } else {
-        for (;;) {
-          if (stopRequested()) return;
-          try {
-            const r = await rotateWarp(cfg);
-            ip = r.ip;
-            lastRotation = { at: Date.now(), ip };
-            state.stats.rotations = (state.stats.rotations || 0) + 1;
-            proxyState(state).failStreak = 0;
-            log(`${tag}: WARP reconectado com IP novo ${ip} (${r.attempts} reconexão(ões) até mudar)`);
-            break;
-          } catch (e) {
-            state.stats.failures = (state.stats.failures || 0) + 1;
-            const p = proxyState(state);
-            p.failStreak++;
-            log(`${tag}: troca de IP falhou (${p.failStreak} sem progresso): ${e.message}; tento de novo em ${Math.round(cfg.rotateFailWaitMs / 1000)}s`);
-            if (shouldSwitchToProxy(cfg, state)) { await switchToProxy(cfg, state, tag); continue; }
-            await interruptibleSleep(cfg.rotateFailWaitMs);
-          }
-        }
-      }
-      }
+      } catch {}
     }
+
+    // 4) egresso novo: cascata v4 (WARP → clean endpoint → Tor → proxy)
+    const ip = await acquireEgress(cfg, state, tag);
     if (stopRequested()) return;
 
     // 5) a sessão continua no erro? (o usuário pode ter mandado algo durante a troca)
@@ -850,7 +1261,9 @@ async function daemonMain(foreground) {
   const queue = [];
   log(`AutoWARP ${VERSION} iniciado (pid ${process.pid})`);
   proxyState(state);
+  syncExitLeg(state);
   if (state.proxy.mode === 'proxy' && state.proxy.url) log(`proxy ativo do ciclo anterior: ${state.proxy.url}`);
+  scheduleUpdateChecks(cfg, state);
 
   try {
     while (!stopRequested()) {
@@ -861,7 +1274,7 @@ async function daemonMain(foreground) {
         cfgMtime = mt;
         const prevStrategy = cfg.strategy;
         Object.assign(cfg, loadConfig());
-        log(`config recarregada (strategy=${cfg.strategy}, proxies=${cfg.proxies.length}, tentativas=${cfg.warpAttemptsBeforeProxy}, retorno=${cfg.proxyReturnMinutes}min)`);
+        log(`config recarregada (strategy=${cfg.strategy}, proxies=${cfg.proxies.length}, tentativas=${cfg.warpAttemptsBeforeNext}, retorno=${cfg.proxyReturnMinutes}min, clean=${cfg.cleanEnabled ? 'on' : 'off'}, tor=${cfg.torEnabled ? 'on' : 'off'})`);
         const p = proxyState(state);
         if (p.mode === 'proxy' && (cfg.strategy === 'warp' || (cfg.strategy === 'warp-then-proxy' && !cfg.proxies.length))) {
           log('strategy nova não usa mais proxy; voltando ao WARP');
@@ -872,6 +1285,7 @@ async function daemonMain(foreground) {
       }
 
       try { await proxyHousekeeping(cfg, state); } catch (e) { log('aviso: housekeeping do proxy falhou: ' + e.message); }
+      syncExitLeg(state);
 
       const now = Date.now();
       if (now - lastDiscover > cfg.discoveryTtlMs) {
@@ -929,9 +1343,17 @@ async function statusReport() {
   console.log(`Eventos: ${s.detected || 0} detectado(s), ${s.rotations || 0} troca(s) de IP, ${s.continuations || 0} continuação(ões), ${s.failures || 0} falha(s)`);
   if (st.proxy && st.proxy.mode === 'proxy' && st.proxy.url) {
     console.log(`Saída: PROXY ativo ${st.proxy.url} (desde ${fmtDateTime(st.proxy.since)})`);
+  } else if (st.exit && st.exit.leg && st.exit.leg !== 'warp') {
+    console.log(`Saída: perna ${LEG_NAMES[st.exit.leg] || st.exit.leg} da cascata (WARP → clean → Tor → proxy)${st.exit.lastEgressIp ? ' · último IP ' + st.exit.lastEgressIp : ''}`);
   } else {
     console.log('Saída: WARP (padrão)');
   }
+  console.log(`Cascata v4: clean endpoint ${cfg.cleanEnabled ? 'ligado' : 'desligado'}, Tor ${cfg.torEnabled ? 'ligado' : 'desligado'}, proxy ${cfg.proxies.length ? cfg.proxies.length + ' URL(s)' : 'sem URL'}`);
+  const burnedNow = Object.entries(burnedLoad()).filter(([, exp]) => exp > Date.now()).map(([ip]) => ip);
+  if (burnedNow.length) console.log(`IPs queimados (${burnedNow.length}): ${burnedNow.join(', ')}`);
+  const upd = st.exit?.updateVersion;
+  if (upd && cmpSemver(upd, VERSION) > 0) console.log(`Atualização: ${upd} disponível em ${st.exit?.updateUrl || 'GitHub'} (nunca automática)`);
+  else if (updateCheckedAt) console.log(`Atualização: em dia (${VERSION}; verificado ${fmtAgo(updateCheckedAt)})`);
   const evs = (st.lastEvents || []).slice(-6);
   if (evs.length) {
     console.log('Últimos eventos:');
@@ -1013,8 +1435,14 @@ function usage() {
     '',
     'Config opcional: ' + CONFIG_FILE,
     '  strategy: "warp" | "proxy" | "warp-then-proxy" (padrão)',
-    '  proxies: ["http://usuario:senha@host:porta", ...]  — usados quando o WARP não resolve',
-    '  warpAttemptsBeforeProxy: 5 · proxyReturnMinutes: 60',
+    '  proxies: ["http://usuario:senha@host:porta", ...]  — última perna da cascata v4 (opcional)',
+    '  Cascata v4: WARP → clean endpoint → Tor → proxy (sem pool; nada é obrigatório)',
+    '  cleanEnabled: true · cleanEndpoints: [] (lista embutida de 27 endpoints)',
+    '  torEnabled: true · tor.httpPort/socksPort/controlPort: 8080/9050/9051 (Tor portátil em %LOCALAPPDATA%\\autowarp\\tor)',
+    '  warpAttemptsBeforeNext: 5 · cleanAttemptsBeforeNext: 2 · torAttemptsBeforeNext: 2',
+    '  burnedTtlMinutes: 0 (expira no próximo 00:00 UTC) · IPs queimados em burned.json',
+    '  updateCheckEnabled: true · updateCheckIntervalHours: 24 (só avisa; nunca atualiza sozinho)',
+    '  warpAttemptsBeforeProxy: 5 (alias antigo de warpAttemptsBeforeNext) · proxyReturnMinutes: 60',
     'Estado e log:    ' + STATE_DIR,
   ].join('\n');
 }

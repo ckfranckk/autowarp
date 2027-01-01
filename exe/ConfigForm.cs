@@ -6,6 +6,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
+using System.Net;
 using System.Text;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -26,6 +27,15 @@ namespace AutoWarp
         readonly TextBox _txtProxies;
         readonly NumericUpDown _numAttempts;
         readonly NumericUpDown _numReturn;
+        // v4: cascata WARP → clean endpoint → Tor → proxy + verificador de atualização
+        readonly CheckBox _cbClean;
+        readonly TextBox _txtEndpoints;
+        readonly NumericUpDown _numCleanAttempts;
+        readonly CheckBox _cbTor;
+        readonly NumericUpDown _numTorAttempts;
+        readonly NumericUpDown _numBurnedTtl;
+        readonly CheckBox _cbUpdate;
+        readonly NumericUpDown _numUpdateHours;
         readonly Label _lblError;
         readonly Button _btnSave;
         readonly Button _btnCancel;
@@ -43,7 +53,7 @@ namespace AutoWarp
             BackColor = Bg;
             ForeColor = Fg;
             Font = new Font("Segoe UI", 9f);
-            ClientSize = new Size(560, 420);
+            ClientSize = new Size(560, 730);
 
             int y = 16;
             Label title = MakeLabel("Como o AutoWARP resolve o limite", Fg, true);
@@ -99,6 +109,84 @@ namespace AutoWarp
             _numReturn.SetBounds(400, y - 2, 144, 24);
             y += 40;
 
+            // ---------- v4: cascata de saída ----------
+            Label l5 = MakeLabel("Cascata de saída após o WARP (só usada se a estratégia não for Só WARP / Só proxy)", Fg, true);
+            l5.SetBounds(16, y, 528, 18); y += 22;
+
+            _cbClean = new CheckBox();
+            _cbClean.Text = "Usar clean endpoint do WARP (troca o endpoint do túnel)";
+            _cbClean.Checked = cfg.cleanEnabled;
+            _cbClean.ForeColor = Fg;
+            _cbClean.BackColor = Bg;
+            _cbClean.SetBounds(16, y, 528, 20); y += 24;
+
+            Label l6 = MakeLabel("Endpoints clean (um por linha; IP ou IP:porta; vazio = lista padrão)", Fg, true);
+            l6.SetBounds(16, y, 520, 18); y += 20;
+            _txtEndpoints = new TextBox();
+            _txtEndpoints.Multiline = true;
+            _txtEndpoints.ScrollBars = ScrollBars.Vertical;
+            _txtEndpoints.AcceptsReturn = true;
+            _txtEndpoints.WordWrap = false;
+            StringBuilder se = new StringBuilder();
+            for (int i = 0; i < cfg.cleanEndpoints.Length; i++)
+            {
+                if (i > 0) se.Append("\r\n");
+                se.Append(cfg.cleanEndpoints[i]);
+            }
+            _txtEndpoints.Text = se.ToString();
+            StyleInput(_txtEndpoints);
+            _txtEndpoints.SetBounds(16, y, 528, 56); y += 64;
+
+            Label l7 = MakeLabel("Tentativas no clean endpoint antes do Tor", Fg, true);
+            l7.SetBounds(16, y, 340, 18);
+            _numCleanAttempts = new NumericUpDown();
+            _numCleanAttempts.Minimum = 1; _numCleanAttempts.Maximum = 100;
+            _numCleanAttempts.Value = Clamp(cfg.cleanAttemptsBeforeNext, 1, 100);
+            StyleNum(_numCleanAttempts);
+            _numCleanAttempts.SetBounds(400, y - 2, 144, 24);
+            y += 32;
+
+            _cbTor = new CheckBox();
+            _cbTor.Text = "Usar Tor como próxima etapa (baixa o Tor portátil na 1ª vez)";
+            _cbTor.Checked = cfg.torEnabled;
+            _cbTor.ForeColor = Fg;
+            _cbTor.BackColor = Bg;
+            _cbTor.SetBounds(16, y, 528, 20); y += 24;
+
+            Label l8 = MakeLabel("Tentativas no Tor antes do proxy", Fg, true);
+            l8.SetBounds(16, y, 340, 18);
+            _numTorAttempts = new NumericUpDown();
+            _numTorAttempts.Minimum = 1; _numTorAttempts.Maximum = 100;
+            _numTorAttempts.Value = Clamp(cfg.torAttemptsBeforeNext, 1, 100);
+            StyleNum(_numTorAttempts);
+            _numTorAttempts.SetBounds(400, y - 2, 144, 24);
+            y += 32;
+
+            Label l9 = MakeLabel("IP queimado expira em (minutos; 0 = próximo 00:00 UTC)", Fg, true);
+            l9.SetBounds(16, y, 340, 18);
+            _numBurnedTtl = new NumericUpDown();
+            _numBurnedTtl.Minimum = 0; _numBurnedTtl.Maximum = 4320;
+            _numBurnedTtl.Value = Clamp(cfg.burnedTtlMinutes, 0, 4320);
+            StyleNum(_numBurnedTtl);
+            _numBurnedTtl.SetBounds(400, y - 2, 144, 24);
+            y += 32;
+
+            _cbUpdate = new CheckBox();
+            _cbUpdate.Text = "Verificar atualizações (só avisa; nunca atualiza sozinho)";
+            _cbUpdate.Checked = cfg.updateCheckEnabled;
+            _cbUpdate.ForeColor = Fg;
+            _cbUpdate.BackColor = Bg;
+            _cbUpdate.SetBounds(16, y, 528, 20); y += 24;
+
+            Label l10 = MakeLabel("Verificar atualizações a cada (horas)", Fg, true);
+            l10.SetBounds(16, y, 340, 18);
+            _numUpdateHours = new NumericUpDown();
+            _numUpdateHours.Minimum = 1; _numUpdateHours.Maximum = 168;
+            _numUpdateHours.Value = Clamp(cfg.updateCheckIntervalHours, 1, 168);
+            StyleNum(_numUpdateHours);
+            _numUpdateHours.SetBounds(400, y - 2, 144, 24);
+            y += 34;
+
             _lblError = MakeLabel("", Color.FromArgb(248, 113, 113), false);
             _lblError.SetBounds(16, y, 528, 18); y += 24;
 
@@ -132,6 +220,20 @@ namespace AutoWarp
             Controls.Add(_numAttempts);
             Controls.Add(l4);
             Controls.Add(_numReturn);
+            Controls.Add(l5);
+            Controls.Add(_cbClean);
+            Controls.Add(l6);
+            Controls.Add(_txtEndpoints);
+            Controls.Add(l7);
+            Controls.Add(_numCleanAttempts);
+            Controls.Add(_cbTor);
+            Controls.Add(l8);
+            Controls.Add(_numTorAttempts);
+            Controls.Add(l9);
+            Controls.Add(_numBurnedTtl);
+            Controls.Add(_cbUpdate);
+            Controls.Add(l10);
+            Controls.Add(_numUpdateHours);
             Controls.Add(_lblError);
             AcceptButton = _btnSave;
             CancelButton = _btnCancel;
@@ -200,6 +302,23 @@ namespace AutoWarp
                     _lblError.Text = "Só-proxy precisa de pelo menos um proxy na lista.";
                     return;
                 }
+                List<string> endpoints = new List<string>();
+                foreach (string rawEp in _txtEndpoints.Text.Split(new string[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string ep = rawEp.Trim();
+                    if (ep.Length == 0) continue;
+                    string hostPart = ep;
+                    int colon = hostPart.LastIndexOf(':');
+                    if (colon >= 0) hostPart = hostPart.Substring(0, colon);
+                    IPAddress parsedIp;
+                    if (!IPAddress.TryParse(hostPart, out parsedIp))
+                    {
+                        _lblError.Text = "Endpoint clean inválido: " + rawEp;
+                        return;
+                    }
+                    if (ep.IndexOf(':') < 0) ep = ep + ":2408";
+                    endpoints.Add(ep);
+                }
 
                 Dictionary<string, object> raw_cfg = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
                 try
@@ -212,10 +331,19 @@ namespace AutoWarp
                 raw_cfg["strategy"] = strategy;
                 raw_cfg["proxies"] = proxies.ToArray();
                 raw_cfg["warpAttemptsBeforeProxy"] = (int)_numAttempts.Value;
+                raw_cfg["warpAttemptsBeforeNext"] = (int)_numAttempts.Value;
                 raw_cfg["proxyReturnMinutes"] = (int)_numReturn.Value;
+                raw_cfg["cleanEnabled"] = _cbClean.Checked;
+                raw_cfg["cleanEndpoints"] = endpoints.ToArray();
+                raw_cfg["cleanAttemptsBeforeNext"] = (int)_numCleanAttempts.Value;
+                raw_cfg["torEnabled"] = _cbTor.Checked;
+                raw_cfg["torAttemptsBeforeNext"] = (int)_numTorAttempts.Value;
+                raw_cfg["burnedTtlMinutes"] = (int)_numBurnedTtl.Value;
+                raw_cfg["updateCheckEnabled"] = _cbUpdate.Checked;
+                raw_cfg["updateCheckIntervalHours"] = (int)_numUpdateHours.Value;
                 try { Directory.CreateDirectory(Path.GetDirectoryName(Paths.ConfigFile)); } catch { }
                 File.WriteAllText(Paths.ConfigFile, _js.Serialize(raw_cfg), Paths.Utf8NoBom);
-                Logger.Write("config salva pelo painel (strategy=" + strategy + ", proxies=" + proxies.Count + ")");
+                Logger.Write("config salva pelo painel (strategy=" + strategy + ", proxies=" + proxies.Count + ", clean=" + _cbClean.Checked + ", tor=" + _cbTor.Checked + ")");
                 if (Environment.GetEnvironmentVariable("AUTOWARP_NO_BALLOON") != "1")
                 {
                     MessageBox.Show(this, "Configuração salva. O AutoWARP recarrega a config sozinho em poucos segundos.", "AutoWARP", MessageBoxButtons.OK, MessageBoxIcon.Information);
